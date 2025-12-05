@@ -53,8 +53,8 @@ class TestEmailMigration:
         dest_client = MagicMock(spec=EmailClient)
         source_client.get_message_count.return_value = 2
         source_client.fetch_messages.return_value = [
-            (b"1", b"Message 1 data"),
-            (b"2", b"Message 2 data"),
+            ("1", b"Message 1 data"),
+            ("2", b"Message 2 data"),
         ]
         dest_client.upload_message.return_value = True
 
@@ -72,8 +72,8 @@ class TestEmailMigration:
         dest_client = MagicMock(spec=EmailClient)
         source_client.get_message_count.return_value = 2
         source_client.fetch_messages.return_value = [
-            (b"1", b"Message 1 data"),
-            (b"2", b"Message 2 data"),
+            ("1", b"Message 1 data"),
+            ("2", b"Message 2 data"),
         ]
         dest_client.upload_message.side_effect = [True, False]
 
@@ -91,8 +91,8 @@ class TestEmailMigration:
         dest_client = MagicMock(spec=EmailClient)
         source_client.get_message_count.return_value = 10
         source_client.fetch_messages.return_value = [
-            (b"1", b"Message 1 data"),
-            (b"2", b"Message 2 data"),
+            ("1", b"Message 1 data"),
+            ("2", b"Message 2 data"),
         ]
         dest_client.upload_message.return_value = True
 
@@ -109,8 +109,8 @@ class TestEmailMigration:
         dest_client = MagicMock(spec=EmailClient)
         source_client.get_message_count.return_value = 2
         source_client.fetch_messages.return_value = [
-            (b"1", b"Message 1 data"),
-            (b"2", b"Message 2 data"),
+            ("1", b"Message 1 data"),
+            ("2", b"Message 2 data"),
         ]
         dest_client.upload_message.return_value = True
 
@@ -129,8 +129,8 @@ class TestEmailMigration:
         source_client.list_folders.return_value = ["INBOX", "Sent"]
         source_client.get_message_count.side_effect = [5, 3]
         source_client.fetch_messages.side_effect = [
-            [(b"1", b"Message 1"), (b"2", b"Message 2")],
-            [(b"3", b"Message 3")],
+            [("1", b"Message 1"), ("2", b"Message 2")],
+            [("3", b"Message 3")],
         ]
         dest_client.upload_message.return_value = True
 
@@ -148,8 +148,8 @@ class TestEmailMigration:
         source_client.list_folders.return_value = ["INBOX", "Sent"]
         source_client.get_message_count.side_effect = [2, 1]
         source_client.fetch_messages.side_effect = [
-            [(b"1", b"Message 1")],
-            [(b"2", b"Message 2")],
+            [("1", b"Message 1")],
+            [("2", b"Message 2")],
         ]
         dest_client.upload_message.return_value = True
 

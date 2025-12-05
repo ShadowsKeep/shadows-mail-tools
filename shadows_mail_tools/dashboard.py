@@ -5,7 +5,7 @@ from typing import Optional
 
 from rich.console import Console
 from textual.app import App, ComposeResult
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, ScrollableContainer, Vertical
 from textual.widgets import Button, Footer, Header, Input, Label, Log, ProgressBar, Static
 
 from shadows_mail_tools.email_client import EmailClient
@@ -30,21 +30,23 @@ class MigrationDashboard(App):
     }
 
     #source_config, #dest_config {
-        height: 20;
+        width: 1fr;
+        min-height: 20;
         border: solid $accent;
         margin: 1;
         padding: 1;
     }
 
     #progress_container {
-        height: 10;
+        min-height: 8;
         border: solid $success;
         margin: 1;
         padding: 1;
     }
 
     #log_container {
-        height: 15;
+        height: 1fr;
+        min-height: 10;
         border: solid $warning;
         margin: 1;
         padding: 1;
@@ -91,7 +93,7 @@ class MigrationDashboard(App):
         yield Container(
             Vertical(
                 Horizontal(
-                    Container(
+                    ScrollableContainer(
                         Label("Source Server Configuration", classes="status-label"),
                         Label("Host:"),
                         Input(placeholder="imap.example.com", id="source_host"),
@@ -104,7 +106,7 @@ class MigrationDashboard(App):
                         Button("Connect Source", id="connect_source"),
                         id="source_config",
                     ),
-                    Container(
+                    ScrollableContainer(
                         Label("Destination Server Configuration", classes="status-label"),
                         Label("Host:"),
                         Input(placeholder="imap.example.com", id="dest_host"),
