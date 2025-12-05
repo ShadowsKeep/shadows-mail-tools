@@ -4,6 +4,8 @@ import logging
 import sys
 import time
 from datetime import datetime
+from enum import Enum
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from rich.console import Console
@@ -14,15 +16,18 @@ from textual.widgets import (
     DataTable,
     Footer,
     Header,
+    Input,
     Label,
     ListItem,
     ListView,
     Log,
     ProgressBar,
+    Select,
     Static,
 )
 from textual.worker import Worker, get_current_worker
 
+from shadows_mail_tools.config_schema import AccountConfig
 from shadows_mail_tools.domain_batch_processor import (
     AccountResult,
     BatchStatus,
@@ -30,8 +35,12 @@ from shadows_mail_tools.domain_batch_processor import (
     DomainBatchProcessor,
 )
 from shadows_mail_tools.email_client import EmailClient
+from shadows_mail_tools.maildir_operations import MaildirBackup, MaildirRestore
 from shadows_mail_tools.migration import EmailMigration
+from shadows_mail_tools.notification_service import NotificationService
 from shadows_mail_tools.platform_utils import PlatformUtils
+from shadows_mail_tools.state_manager import StateManager
+from shadows_mail_tools.sync_operations import SyncOperation, SyncStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +55,15 @@ if sys.stdout:
     except (AttributeError, ValueError):
         # Python < 3.7 or encoding not changeable
         pass
+
+
+class OperationMode(Enum):
+    """Operation mode types."""
+
+    MIGRATE = "migrate"
+    BACKUP = "backup"
+    RESTORE = "restore"
+    SYNC = "sync"
 
 
 class MigrationDashboard(App):
@@ -114,6 +132,25 @@ class MigrationDashboard(App):
     .hidden {
         display: none;
     }
+
+    #mode_selector {
+        height: 3;
+        border: solid $primary;
+        margin: 1;
+        padding: 1;
+    }
+
+    #config_form {
+        height: auto;
+        border: solid $accent;
+        margin: 1;
+        padding: 1;
+    }
+
+    Input {
+        width: 1fr;
+        margin: 1;
+    }
     """
 
     BINDINGS = [
@@ -124,14 +161,24 @@ class MigrationDashboard(App):
         ("d", "toggle_view", "Toggle View"),
     ]
 
-    def __init__(self, batch_processor: Optional[DomainBatchProcessor] = None):
+    def __init__(
+        self,
+        batch_processor: Optional[DomainBatchProcessor] = None,
+        accounts: Optional[List[AccountConfig]] = None,
+        notification_service: Optional[NotificationService] = None,
+    ):
         """Initialize the dashboard.
 
         Args:
             batch_processor: Optional DomainBatchProcessor instance
+            accounts: Optional list of account configurations
+            notification_service: Optional notification service
         """
         super().__init__()
         self.batch_processor = batch_processor
+        self.accounts = accounts or []
+        self.notification_service = notification_service
+        self.operation_mode = OperationMode.MIGRATE
         self.batches: Dict[str, DomainBatch] = {}
         self.account_results: Dict[str, AccountResult] = {}
         self.is_migrating = False
@@ -143,6 +190,10 @@ class MigrationDashboard(App):
         self.completed_messages = 0
         self.failed_messages = 0
         self.migration_worker: Optional[Worker] = None
+        # Mode-specific configuration
+        self.backup_path: Optional[Path] = None
+        self.restore_path: Optional[Path] = None
+        self.sync_strategy = SyncStrategy.INCREMENTAL
 
     def compose(self) -> ComposeResult:
         """Create child widgets for the app."""
@@ -150,7 +201,32 @@ class MigrationDashboard(App):
         yield Container(
             Vertical(
                 Container(
-                    Label("Migration Statistics", classes="status-label"),
+                    Label("Operation Mode", classes="status-label"),
+                    Select(
+                        [
+                            ("Migrate", OperationMode.MIGRATE),
+                            ("Backup", OperationMode.BACKUP),
+                            ("Restore", OperationMode.RESTORE),
+                            ("Sync", OperationMode.SYNC),
+                        ],
+                        value=OperationMode.MIGRATE,
+                        id="mode_selector",
+                        disabled=False,
+                    ),
+                    id="mode_selector_container",
+                ),
+                Container(
+                    Label("Configuration", classes="status-label", id="config_label"),
+                    Vertical(
+                        Static("Select operation mode to configure", id="config_placeholder"),
+                        id="config_form",
+                        classes="hidden",
+                    ),
+                    id="config_container",
+                    classes="hidden",
+                ),
+                Container(
+                    Label("Operation Statistics", id="stats_label", classes="status-label"),
                     Horizontal(
                         Static("Total: 0", id="stat_total"),
                         Static("Completed: 0", id="stat_completed"),
@@ -167,7 +243,7 @@ class MigrationDashboard(App):
                     id="main_view",
                 ),
                 Container(
-                    Label("Migration Log", classes="status-label"),
+                    Label("Operation Log", id="log_label", classes="status-label"),
                     Log(id="migration_log", max_lines=20),
                     id="log_container",
                 ),
@@ -177,10 +253,71 @@ class MigrationDashboard(App):
 
     def on_mount(self) -> None:
         """Called when app starts."""
-        self.log_message("Dashboard initialized. Ready for migration.")
+        self.log_message("Dashboard initialized. Select operation mode to begin.")
         self._setup_domain_table()
         self._setup_account_list()
+        self._setup_mode_selector()
         self.set_interval(0.25, self._update_display)  # 250ms refresh rate
+
+    def _setup_mode_selector(self) -> None:
+        """Setup mode selector event handler."""
+        mode_selector = self.query_one("#mode_selector", Select)
+        mode_selector.value = OperationMode.MIGRATE
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        """Handle mode selector change."""
+        if event.select.id == "mode_selector":
+            self.operation_mode = event.value
+            self._update_config_form()
+            mode_name = event.value.value.title()
+            self.log_message(f"Operation mode changed to: {mode_name}")
+
+    def _update_config_form(self) -> None:
+        """Update configuration form based on selected mode."""
+        config_form = self.query_one("#config_form", Vertical)
+        config_container = self.query_one("#config_container", Container)
+        config_label = self.query_one("#config_label", Label)
+
+        # Clear existing form
+        config_form.remove_children()
+
+        if self.operation_mode == OperationMode.MIGRATE:
+            config_label.update("Migration Configuration")
+            config_form.mount(Static("Migration uses accounts from configuration file."))
+            if self.batch_processor:
+                config_form.mount(Button("Start Migration", id="start_button"))
+            else:
+                config_form.mount(Static("No batch processor configured. Load config file first."))
+        elif self.operation_mode == OperationMode.BACKUP:
+            config_label.update("Backup Configuration")
+            config_form.mount(Label("Backup Path:"))
+            config_form.mount(Input(placeholder="/path/to/backup", id="backup_path_input"))
+            config_form.mount(Button("Start Backup", id="start_button"))
+        elif self.operation_mode == OperationMode.RESTORE:
+            config_label.update("Restore Configuration")
+            config_form.mount(Label("Restore Path:"))
+            config_form.mount(Input(placeholder="/path/to/backup", id="restore_path_input"))
+            config_form.mount(Button("Start Restore", id="start_button"))
+        elif self.operation_mode == OperationMode.SYNC:
+            config_label.update("Sync Configuration")
+            config_form.mount(Label("Sync Strategy:"))
+            strategy_select = Select(
+                [("One-Way", SyncStrategy.ONE_WAY), ("Incremental", SyncStrategy.INCREMENTAL)],
+                value=SyncStrategy.INCREMENTAL,
+                id="sync_strategy_select",
+            )
+            config_form.mount(strategy_select)
+            config_form.mount(Button("Start Sync", id="start_button"))
+
+        config_container.remove_class("hidden")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle button press events."""
+        if event.button.id == "start_button":
+            if self.is_migrating:
+                self.log_message("Operation already in progress", "warning")
+                return
+            self._start_operation()
 
     def _setup_domain_table(self) -> None:
         """Setup domain batch table."""
@@ -221,11 +358,25 @@ class MigrationDashboard(App):
             if elapsed > 0:
                 throughput = (completed / elapsed) * 60  # messages per minute
 
+        # Update labels based on operation mode
+        stats_label = self.query_one("#stats_label", Label)
+        if self.operation_mode == OperationMode.BACKUP:
+            stats_label.update("Backup Statistics")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} files/min")
+        elif self.operation_mode == OperationMode.RESTORE:
+            stats_label.update("Restore Statistics")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+        elif self.operation_mode == OperationMode.SYNC:
+            stats_label.update("Sync Statistics")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+        else:
+            stats_label.update("Migration Statistics")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+
         self.query_one("#stat_total", Static).update(f"Total: {total}")
         self.query_one("#stat_completed", Static).update(f"Completed: {completed}")
         self.query_one("#stat_failed", Static).update(f"Failed: {failed}")
         self.query_one("#stat_remaining", Static).update(f"Remaining: {remaining}")
-        self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
 
     def _update_domain_table(self) -> None:
         """Update domain batch table."""
@@ -314,19 +465,20 @@ class MigrationDashboard(App):
         else:
             log_widget.write(f"[{timestamp}] {domain_prefix}{message}")
 
-    async def start_migration(self, batch_processor: Optional[DomainBatchProcessor] = None):
-        """Start the email migration process.
+    def _start_operation(self) -> None:
+        """Start the selected operation."""
+        if self.operation_mode == OperationMode.MIGRATE:
+            self._start_migration()
+        elif self.operation_mode == OperationMode.BACKUP:
+            self._start_backup()
+        elif self.operation_mode == OperationMode.RESTORE:
+            self._start_restore()
+        elif self.operation_mode == OperationMode.SYNC:
+            self._start_sync()
 
-        Args:
-            batch_processor: Optional DomainBatchProcessor instance
-        """
-        if self.is_migrating:
-            self.log_message("Migration already in progress", "warning")
-            return
-
-        if batch_processor:
-            self.batch_processor = batch_processor
-        elif not self.batch_processor:
+    def _start_migration(self) -> None:
+        """Start the email migration process."""
+        if not self.batch_processor:
             self.log_message("No batch processor configured", "error")
             return
 
@@ -349,7 +501,6 @@ class MigrationDashboard(App):
             """Progress callback for migration."""
             domain = None
             if "[" in message and "]" in message:
-                # Extract domain from message like "[domain] message"
                 start = message.find("[")
                 end = message.find("]")
                 if start >= 0 and end > start:
@@ -360,13 +511,84 @@ class MigrationDashboard(App):
             self.completed_messages = current
             self.total_messages = total
 
-        # Set processor's progress callback if not already set
         if self.batch_processor.progress_callback is None:
             self.batch_processor.progress_callback = progress_callback
 
-        # Start migration in background
         self.migration_worker = self.run_worker(
             self._run_migration, name="migration", exclusive=False
+        )
+
+    def _start_backup(self) -> None:
+        """Start backup operation."""
+        backup_path_input = self.query_one("#backup_path_input", Input, allow_none=True)
+        if not backup_path_input or not backup_path_input.value:
+            self.log_message("Backup path is required", "error")
+            return
+
+        try:
+            self.backup_path = Path(backup_path_input.value)
+            self.backup_path.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            self.log_message(f"Invalid backup path: {e}", "error")
+            return
+
+        if not self.accounts:
+            self.log_message("No accounts configured for backup", "error")
+            return
+
+        self.is_migrating = True
+        self.start_time = datetime.now()
+        self.log_message(f"Starting backup to {self.backup_path}...", "success")
+
+        self.migration_worker = self.run_worker(
+            self._run_backup, name="backup", exclusive=False
+        )
+
+    def _start_restore(self) -> None:
+        """Start restore operation."""
+        restore_path_input = self.query_one("#restore_path_input", Input, allow_none=True)
+        if not restore_path_input or not restore_path_input.value:
+            self.log_message("Restore path is required", "error")
+            return
+
+        try:
+            self.restore_path = Path(restore_path_input.value)
+            if not self.restore_path.exists():
+                self.log_message("Restore path does not exist", "error")
+                return
+        except Exception as e:
+            self.log_message(f"Invalid restore path: {e}", "error")
+            return
+
+        if not self.accounts:
+            self.log_message("No accounts configured for restore", "error")
+            return
+
+        self.is_migrating = True
+        self.start_time = datetime.now()
+        self.log_message(f"Starting restore from {self.restore_path}...", "success")
+
+        self.migration_worker = self.run_worker(
+            self._run_restore, name="restore", exclusive=False
+        )
+
+    def _start_sync(self) -> None:
+        """Start sync operation."""
+        strategy_select = self.query_one("#sync_strategy_select", Select, allow_none=True)
+        if strategy_select:
+            self.sync_strategy = strategy_select.value
+
+        if not self.accounts:
+            self.log_message("No accounts configured for sync", "error")
+            return
+
+        self.is_migrating = True
+        self.start_time = datetime.now()
+        strategy_name = "incremental" if self.sync_strategy == SyncStrategy.INCREMENTAL else "one-way"
+        self.log_message(f"Starting sync with {strategy_name} strategy...", "success")
+
+        self.migration_worker = self.run_worker(
+            self._run_sync, name="sync", exclusive=False
         )
 
     async def _run_migration(self) -> None:
@@ -375,25 +597,237 @@ class MigrationDashboard(App):
         migration_id = f"migration_{int(time.time())}"
 
         try:
-            # Process batches
             completed_batches = await asyncio.to_thread(
                 self.batch_processor.process_batches, migration_id
             )
 
-            # Update batches with results
             self.batches = completed_batches
 
-            # Also sync with processor's domain_batches
             if hasattr(self.batch_processor, "domain_batches"):
                 self.batches = self.batch_processor.domain_batches.copy()
 
             if not worker.is_cancelled:
                 self.log_message("Migration complete!", "success")
+                if self.notification_service:
+                    self.notification_service.send_account_completion(
+                        account_name="All accounts",
+                        migrated_count=self.completed_messages,
+                        failed_count=self.failed_messages,
+                    )
                 self.is_migrating = False
 
         except Exception as e:
             if not worker.is_cancelled:
                 self.log_message(f"Migration error: {str(e)}", "error")
+                if self.notification_service:
+                    self.notification_service.send_error(
+                        error_type="Migration Error",
+                        message=str(e),
+                        account_name="Migration",
+                    )
+                self.is_migrating = False
+
+    async def _run_backup(self) -> None:
+        """Run backup in background worker."""
+        worker = get_current_worker()
+
+        try:
+            total_exported = 0
+            for account in self.accounts:
+                if worker.is_cancelled:
+                    break
+
+                self.log_message(f"Backing up account: {account.name}...")
+                account_backup_path = self.backup_path / account.name
+
+                source_client = EmailClient(
+                    account.source_host, account.source_port, account.source_use_ssl
+                )
+                if not source_client.connect(account.source_username, account.source_password):
+                    self.log_message(f"Failed to connect to source for {account.name}", "error")
+                    continue
+
+                try:
+                    backup_op = MaildirBackup(account_backup_path)
+
+                    def progress_callback(folder: str, current: int, total: int):
+                        """Progress callback for backup."""
+                        if current > 0:
+                            self.log_message(f"[{account.name}] {folder}: {current}/{total} messages")
+                        self.completed_messages = total_exported + current
+                        self.total_messages = max(self.total_messages, total_exported + total)
+
+                    results = await asyncio.to_thread(
+                        backup_op.export_all_folders, source_client, progress_callback
+                    )
+
+                    account_exported = sum(
+                        folder_stats.get("exported", 0) for folder_stats in results.values()
+                    )
+                    total_exported += account_exported
+                    self.log_message(
+                        f"Backed up {account_exported} messages from {account.name}", "success"
+                    )
+                finally:
+                    source_client.disconnect()
+
+            if not worker.is_cancelled:
+                self.log_message(f"Backup complete! Total: {total_exported} messages", "success")
+                if self.notification_service:
+                    self.notification_service.send_account_completion(
+                        account_name="Backup",
+                        migrated_count=total_exported,
+                        failed_count=0,
+                    )
+                self.is_migrating = False
+
+        except Exception as e:
+            if not worker.is_cancelled:
+                self.log_message(f"Backup error: {str(e)}", "error")
+                if self.notification_service:
+                    self.notification_service.send_error(
+                        error_type="Backup Error", message=str(e), account_name="Backup"
+                    )
+                self.is_migrating = False
+
+    async def _run_restore(self) -> None:
+        """Run restore in background worker."""
+        worker = get_current_worker()
+
+        try:
+            total_imported = 0
+            for account in self.accounts:
+                if worker.is_cancelled:
+                    break
+
+                account_backup_path = self.restore_path / account.name
+                if not account_backup_path.exists():
+                    self.log_message(f"Backup not found for {account.name}, skipping...", "warning")
+                    continue
+
+                self.log_message(f"Restoring account: {account.name}...")
+
+                dest_client = EmailClient(account.dest_host, account.dest_port, account.dest_use_ssl)
+                if not dest_client.connect(account.dest_username, account.dest_password):
+                    self.log_message(f"Failed to connect to destination for {account.name}", "error")
+                    continue
+
+                try:
+                    restore_op = MaildirRestore(account_backup_path)
+
+                    def progress_callback(folder: str, current: int, total: int):
+                        """Progress callback for restore."""
+                        if current > 0:
+                            self.log_message(f"[{account.name}] {folder}: {current}/{total} messages")
+                        self.completed_messages = total_imported + current
+                        self.total_messages = max(self.total_messages, total_imported + total)
+
+                    results = await asyncio.to_thread(
+                        restore_op.import_all_folders, dest_client, progress_callback
+                    )
+
+                    account_imported = sum(
+                        folder_stats.get("imported", 0) for folder_stats in results.values()
+                    )
+                    total_imported += account_imported
+                    self.log_message(
+                        f"Restored {account_imported} messages to {account.name}", "success"
+                    )
+                finally:
+                    dest_client.disconnect()
+
+            if not worker.is_cancelled:
+                self.log_message(f"Restore complete! Total: {total_imported} messages", "success")
+                if self.notification_service:
+                    self.notification_service.send_account_completion(
+                        account_name="Restore",
+                        migrated_count=total_imported,
+                        failed_count=0,
+                    )
+                self.is_migrating = False
+
+        except Exception as e:
+            if not worker.is_cancelled:
+                self.log_message(f"Restore error: {str(e)}", "error")
+                if self.notification_service:
+                    self.notification_service.send_error(
+                        error_type="Restore Error", message=str(e), account_name="Restore"
+                    )
+                self.is_migrating = False
+
+    async def _run_sync(self) -> None:
+        """Run sync in background worker."""
+        worker = get_current_worker()
+        state_manager = StateManager(checkpoint_interval=30)
+
+        try:
+            total_synced = 0
+            for account in self.accounts:
+                if worker.is_cancelled:
+                    break
+
+                self.log_message(f"Syncing account: {account.name}...")
+
+                source_client = EmailClient(
+                    account.source_host, account.source_port, account.source_use_ssl
+                )
+                dest_client = EmailClient(account.dest_host, account.dest_port, account.dest_use_ssl)
+
+                if not source_client.connect(account.source_username, account.source_password):
+                    self.log_message(f"Failed to connect to source for {account.name}", "error")
+                    continue
+
+                if not dest_client.connect(account.dest_username, account.dest_password):
+                    self.log_message(f"Failed to connect to destination for {account.name}", "error")
+                    source_client.disconnect()
+                    continue
+
+                try:
+                    sync_op = SyncOperation(
+                        source_client=source_client,
+                        dest_client=dest_client,
+                        strategy=self.sync_strategy,
+                        state_manager=state_manager,
+                    )
+
+                    def progress_callback(current: int, total: int, message: str):
+                        """Progress callback for sync."""
+                        self.log_message(f"[{account.name}] {message}")
+                        self.completed_messages = total_synced + current
+                        self.total_messages = max(self.total_messages, total_synced + total)
+
+                    sync_op.progress_callback = progress_callback
+
+                    results = await asyncio.to_thread(sync_op.sync_all_folders)
+
+                    account_synced = sum(
+                        folder_stats.get("synced", 0) for folder_stats in results.values()
+                    )
+                    total_synced += account_synced
+                    self.log_message(
+                        f"Synced {account_synced} messages for {account.name}", "success"
+                    )
+                finally:
+                    source_client.disconnect()
+                    dest_client.disconnect()
+
+            if not worker.is_cancelled:
+                self.log_message(f"Sync complete! Total: {total_synced} messages", "success")
+                if self.notification_service:
+                    self.notification_service.send_account_completion(
+                        account_name="Sync",
+                        migrated_count=total_synced,
+                        failed_count=0,
+                    )
+                self.is_migrating = False
+
+        except Exception as e:
+            if not worker.is_cancelled:
+                self.log_message(f"Sync error: {str(e)}", "error")
+                if self.notification_service:
+                    self.notification_service.send_error(
+                        error_type="Sync Error", message=str(e), account_name="Sync"
+                    )
                 self.is_migrating = False
 
     def action_pause_resume(self) -> None:
@@ -467,19 +901,30 @@ class MigrationDashboard(App):
     def action_quit(self) -> None:
         """Quit the application with confirmation."""
         if self.is_migrating:
-            self.log_message("Migration in progress. Use 's' to stop first.", "warning")
+            mode_name = self.operation_mode.value.title()
+            self.log_message(f"{mode_name} in progress. Use 's' to stop first.", "warning")
             return
 
         self.exit()
 
 
-def run_dashboard(batch_processor: Optional[DomainBatchProcessor] = None):
+def run_dashboard(
+    batch_processor: Optional[DomainBatchProcessor] = None,
+    accounts: Optional[List[AccountConfig]] = None,
+    notification_service: Optional[NotificationService] = None,
+):
     """Run the migration dashboard.
 
     Args:
         batch_processor: Optional DomainBatchProcessor instance
+        accounts: Optional list of account configurations
+        notification_service: Optional notification service
     """
-    app = MigrationDashboard(batch_processor=batch_processor)
+    app = MigrationDashboard(
+        batch_processor=batch_processor,
+        accounts=accounts,
+        notification_service=notification_service,
+    )
     app.run()
 
 

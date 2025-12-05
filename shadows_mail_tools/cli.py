@@ -116,6 +116,8 @@ def dashboard(config: Optional[str]):
     try:
         # Load config if provided
         batch_processor = None
+        accounts = None
+        notification_service = None
         if config:
             cfg = load_config(config)
             # Create batch processor from config
@@ -128,8 +130,15 @@ def dashboard(config: Optional[str]):
                 accounts=accounts,
                 concurrency=cfg.settings.concurrency,
             )
+            # Create notification service if configured
+            if cfg.notifications and cfg.notifications.discord_webhook_url:
+                notification_service = NotificationService(cfg.notifications.discord_webhook_url)
 
-        run_dashboard(batch_processor=batch_processor)
+        run_dashboard(
+            batch_processor=batch_processor,
+            accounts=accounts,
+            notification_service=notification_service,
+        )
     except KeyboardInterrupt:
         click.echo("\nDashboard closed by user.")
         sys.exit(0)
