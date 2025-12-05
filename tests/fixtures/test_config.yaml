@@ -1,0 +1,56 @@
+settings:
+  concurrency: 2
+  checkpoint_interval: 30
+
+notifications:
+  discord_webhook_url: "https://discord.com/api/webhooks/test_webhook"
+
+retry:
+  max_retries: 3
+  retry_delay: 5
+  backoff_multiplier: 2.0
+
+folder_mappings:
+  "INBOX.Sent": "Sent"
+  "INBOX.Trash": "Trash"
+
+accounts:
+  - name: account1
+    source_host: localhost
+    source_port: 9930
+    source_username: user1@example.com
+    source_password: pass1
+    dest_host: localhost
+    dest_port: 9931
+    dest_username: user1@dest.com
+    dest_password: pass1
+    source_use_ssl: false
+    dest_use_ssl: false
+
+  - name: account2
+    source_host: localhost
+    source_port: 9930
+    source_username: user2@example.com
+    source_password: pass2
+    dest_host: localhost
+    dest_port: 9931
+    dest_username: user2@dest.com
+    dest_password: pass2
+    source_use_ssl: false
+    dest_use_ssl: false
+
+  - name: account3
+    source_host: localhost
+    source_port: 9930
+    source_username: user3@test.com
+    source_password: pass3
+    dest_host: localhost
+    dest_port: 9931
+    dest_username: user3@dest.com
+    dest_password: pass3
+    source_use_ssl: false
+    dest_use_ssl: false
+
+domain_batching:
+  batch_size: 10
+  domains: []

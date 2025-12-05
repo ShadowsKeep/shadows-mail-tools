@@ -1,8 +1,9 @@
 """Email migration logic."""
 import logging
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
 from shadows_mail_tools.email_client import EmailClient
+from shadows_mail_tools.folder_mapping import FolderMapping
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +83,31 @@ class EmailMigration:
                 "errors": [],
             }
 
+        # Check if rate limited before starting migration
+        if self.source_client.is_rate_limited or self.dest_client.is_rate_limited:
+            error_msg = "Rate limit detected, migration paused"
+            self.errors.append(error_msg)
+            logger.error(error_msg)
+            return {
+                "total": total_messages,
+                "migrated": 0,
+                "failed": 0,
+                "errors": self.errors,
+            }
+
         # Migrate each message
         for idx, (msg_id, msg_data) in enumerate(messages, 1):
             if self.progress_callback:
                 self.progress_callback(
                     idx, total_messages, f"Migrating message {idx}/{total_messages}"
                 )
+
+            # Check for rate limit during migration
+            if self.dest_client.is_rate_limited:
+                error_msg = f"Rate limit detected during migration, stopping at message {idx}"
+                self.errors.append(error_msg)
+                logger.error(error_msg)
+                break
 
             if self.dest_client.upload_message(dest_folder, msg_data):
                 self.migrated_count += 1
@@ -111,12 +131,14 @@ class EmailMigration:
             "errors": self.errors,
         }
 
-    def migrate_all_folders(self, folder_mapping: Optional[dict] = None) -> dict:
+    def migrate_all_folders(
+        self, folder_mapping: Optional[Union[Dict[str, str], FolderMapping]] = None
+    ) -> dict:
         """Migrate all folders from source to destination.
 
         Args:
-            folder_mapping: Optional dict mapping source folder names to dest folder names.
-                          If None, uses same folder names.
+            folder_mapping: Optional dict or FolderMapping instance mapping source folder names
+                          to dest folder names. If None, uses same folder names.
 
         Returns:
             Dictionary with overall migration statistics
@@ -136,11 +158,13 @@ class EmailMigration:
         all_errors = []
 
         for source_folder in source_folders:
-            dest_folder = (
-                folder_mapping.get(source_folder, source_folder)
-                if folder_mapping
-                else source_folder
-            )
+            # Handle FolderMapping instance or dict
+            if isinstance(folder_mapping, FolderMapping):
+                dest_folder = folder_mapping.map_folder(source_folder)
+            elif isinstance(folder_mapping, dict):
+                dest_folder = folder_mapping.get(source_folder, source_folder)
+            else:
+                dest_folder = source_folder
 
             result = self.migrate_folder(source_folder, dest_folder)
             total_migrated += result["migrated"]

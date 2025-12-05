@@ -7,6 +7,16 @@ click>=8.1.7
 imaplib2>=3.6
 email-validator>=2.1.0
 
+# Configuration
+pyyaml>=6.0.1
+
+# Security
+cryptography>=41.0.0
+keyring>=24.3.0
+
+# HTTP requests
+requests>=2.31.0
+
 # Testing
 pytest>=7.4.3
 pytest-cov>=4.1.0

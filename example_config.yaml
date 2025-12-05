@@ -1,0 +1,53 @@
+# Example YAML Configuration File for Email Migration Tool
+# This file demonstrates the structure and options available
+
+settings:
+  concurrency: 5
+  checkpoint_interval: 100
+
+notifications:
+  discord_webhook_url: "https://discord.com/api/webhooks/your-webhook-url"
+
+retry:
+  max_retries: 3
+  retry_delay: 5
+  backoff_multiplier: 2.0
+
+folder_mappings:
+  INBOX: "Inbox"
+  Sent: "Sent Items"
+  Drafts: "Drafts"
+  Trash: "Deleted Items"
+
+accounts:
+  - name: "account1"
+    source_host: "imap.source.com"
+    source_port: 993
+    source_username: "user1@source.com"
+    source_password: "source_password_here"
+    source_use_ssl: true
+    dest_host: "imap.destination.com"
+    dest_port: 993
+    dest_username: "user1@destination.com"
+    dest_password: "dest_password_here"
+    dest_use_ssl: true
+    domain: "example.com"
+
+  - name: "account2"
+    source_host: "imap.source2.com"
+    source_port: 993
+    source_username: "user2@source2.com"
+    source_password: "source_password_here"
+    source_use_ssl: true
+    dest_host: "imap.destination2.com"
+    dest_port: 993
+    dest_username: "user2@destination2.com"
+    dest_password: "dest_password_here"
+    dest_use_ssl: true
+    domain: "example2.com"
+
+domain_batching:
+  batch_size: 10
+  domains:
+    - "example.com"
+    - "example2.com"

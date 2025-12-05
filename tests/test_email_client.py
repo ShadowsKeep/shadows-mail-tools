@@ -1,7 +1,10 @@
 """Tests for EmailClient."""
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from shadows_mail_tools.email_client import EmailClient
+from shadows_mail_tools.oauth2_handler import OAuth2Handler
 
 
 class TestEmailClient:
@@ -122,3 +125,67 @@ class TestEmailClient:
 
             mock_connection.close.assert_called_once()
             mock_connection.logout.assert_called_once()
+
+    @patch("shadows_mail_tools.email_client.imaplib.IMAP4_SSL")
+    def test_connect_oauth2_success(self, mock_imap_ssl):
+        """Test successful OAuth2 connection."""
+        mock_connection = MagicMock()
+        mock_imap_ssl.return_value = mock_connection
+        mock_connection._new_tag.return_value = "A001"
+        mock_connection.readline.side_effect = [
+            b"+ \r\n",  # Server ready for auth string
+            b"A001 OK authenticated\r\n",  # Success response
+        ]
+
+        mock_oauth2_handler = MagicMock(spec=OAuth2Handler)
+        mock_oauth2_handler.get_access_token.return_value = ("access_token_123", "refresh_token_456")
+
+        client = EmailClient("imap.gmail.com", 993, use_ssl=True)
+        result = client.connect(
+            "user@gmail.com", auth_method="oauth2", oauth2_handler=mock_oauth2_handler
+        )
+
+        assert result is True
+        assert client.authenticated is True
+        mock_oauth2_handler.get_access_token.assert_called_once_with("user@gmail.com")
+
+    @patch("shadows_mail_tools.email_client.imaplib.IMAP4_SSL")
+    def test_connect_oauth2_no_handler(self, mock_imap_ssl):
+        """Test OAuth2 connection without handler."""
+        mock_connection = MagicMock()
+        mock_imap_ssl.return_value = mock_connection
+
+        client = EmailClient("imap.gmail.com", 993, use_ssl=True)
+        result = client.connect("user@gmail.com", auth_method="oauth2")
+
+        assert result is False
+        assert client.authenticated is False
+
+    @patch("shadows_mail_tools.email_client.imaplib.IMAP4_SSL")
+    def test_connect_oauth2_token_failure(self, mock_imap_ssl):
+        """Test OAuth2 connection when token acquisition fails."""
+        mock_connection = MagicMock()
+        mock_imap_ssl.return_value = mock_connection
+
+        mock_oauth2_handler = MagicMock(spec=OAuth2Handler)
+        mock_oauth2_handler.get_access_token.side_effect = ValueError("Token acquisition failed")
+
+        client = EmailClient("imap.gmail.com", 993, use_ssl=True)
+        result = client.connect(
+            "user@gmail.com", auth_method="oauth2", oauth2_handler=mock_oauth2_handler
+        )
+
+        assert result is False
+        assert client.authenticated is False
+
+    @patch("shadows_mail_tools.email_client.imaplib.IMAP4_SSL")
+    def test_connect_basic_auth_no_password(self, mock_imap_ssl):
+        """Test basic auth connection without password."""
+        mock_connection = MagicMock()
+        mock_imap_ssl.return_value = mock_connection
+
+        client = EmailClient("imap.example.com", 993, use_ssl=True)
+        result = client.connect("user@example.com", password=None, auth_method="basic")
+
+        assert result is False
+        assert client.authenticated is False

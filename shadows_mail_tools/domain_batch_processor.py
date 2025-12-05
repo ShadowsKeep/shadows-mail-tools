@@ -1,0 +1,405 @@
+"""Domain batch processor for parallel email migration."""
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable, Dict, List, Optional
+
+from shadows_mail_tools.config_schema import AccountConfig
+from shadows_mail_tools.email_client import EmailClient
+from shadows_mail_tools.migration import EmailMigration
+from shadows_mail_tools.notification_service import NotificationService
+from shadows_mail_tools.state_manager import StateManager
+
+logger = logging.getLogger(__name__)
+
+
+class BatchStatus(Enum):
+    """Status of a domain batch."""
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+@dataclass
+class DomainBatch:
+    """Represents a batch of accounts for a domain."""
+
+    domain: str
+    accounts: List[AccountConfig] = field(default_factory=list)
+    status: BatchStatus = BatchStatus.PENDING
+    accounts_completed: int = 0
+    accounts_failed: int = 0
+    total_accounts: int = 0
+    errors: List[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        """Initialize total_accounts from accounts list."""
+        self.total_accounts = len(self.accounts)
+
+
+@dataclass
+class AccountResult:
+    """Result of processing a single account."""
+
+    account_name: str
+    success: bool
+    migrated_count: int = 0
+    failed_count: int = 0
+    error: Optional[str] = None
+
+
+def extract_domain_from_username(username: str) -> str:
+    """
+    Extract domain from email username.
+
+    Args:
+        username: Email username (e.g., "user@gmail.com")
+
+    Returns:
+        Domain name (e.g., "gmail.com")
+
+    Raises:
+        ValueError: If username doesn't contain '@'
+    """
+    if "@" not in username:
+        raise ValueError(f"Invalid email username format: {username}")
+
+    return username.split("@", 1)[1].lower()
+
+
+class DomainBatchProcessor:
+    """Processes email account migrations grouped by domain in parallel."""
+
+    def __init__(
+        self,
+        accounts: List[AccountConfig],
+        concurrency: int = 3,
+        notification_service: Optional[NotificationService] = None,
+        state_manager: Optional[StateManager] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ):
+        """
+        Initialize the domain batch processor.
+
+        Args:
+            accounts: List of account configurations to process
+            concurrency: Number of domain batches to process in parallel (default: 3)
+            notification_service: Optional notification service for batch completion
+            state_manager: Optional state manager for checkpoint persistence
+            progress_callback: Optional callback for progress updates
+        """
+        self.accounts = accounts
+        self.concurrency = concurrency
+        self.notification_service = notification_service
+        self.state_manager = state_manager
+        self.progress_callback = progress_callback
+        self.domain_batches: Dict[str, DomainBatch] = {}
+        self._group_accounts_by_domain()
+
+    def _group_accounts_by_domain(self) -> None:
+        """Group accounts by their source domain."""
+        for account in self.accounts:
+            try:
+                # Extract domain from source username
+                domain = extract_domain_from_username(account.source_username)
+
+                if domain not in self.domain_batches:
+                    self.domain_batches[domain] = DomainBatch(domain=domain)
+
+                self.domain_batches[domain].accounts.append(account)
+            except ValueError as e:
+                logger.warning(f"Skipping account {account.name}: {e}")
+                continue
+
+        # Update total_accounts for each batch
+        for batch in self.domain_batches.values():
+            batch.total_accounts = len(batch.accounts)
+
+        logger.info(f"Grouped {len(self.accounts)} accounts into {len(self.domain_batches)} domain batches")
+
+    def _process_account(
+        self, account: AccountConfig, migration_id: str
+    ) -> AccountResult:
+        """
+        Process a single account migration.
+
+        Args:
+            account: Account configuration to process
+            migration_id: Unique migration identifier for state tracking
+
+        Returns:
+            AccountResult with processing outcome
+        """
+        account_migration_id = f"{migration_id}_{account.name}"
+        logger.info(f"Processing account: {account.name} ({account.source_username})")
+
+            try:
+                # Create email clients with retry configuration
+                # Note: Retry config should come from config, using defaults for now
+                source_client = EmailClient(
+                    account.source_host,
+                    account.source_port,
+                    account.source_use_ssl,
+                    max_retries=3,
+                    retry_delay=1.0,
+                    backoff_multiplier=2.0,
+                    notification_service=self.notification_service,
+                )
+                dest_client = EmailClient(
+                    account.dest_host,
+                    account.dest_port,
+                    account.dest_use_ssl,
+                    max_retries=3,
+                    retry_delay=1.0,
+                    backoff_multiplier=2.0,
+                    notification_service=self.notification_service,
+                )
+
+            # Connect to source
+            if not source_client.connect(account.source_username, account.source_password):
+                error_msg = f"Failed to connect to source server for {account.name}"
+                logger.error(error_msg)
+                return AccountResult(account_name=account.name, success=False, error=error_msg)
+
+            # Connect to destination
+            if not dest_client.connect(account.dest_username, account.dest_password):
+                error_msg = f"Failed to connect to destination server for {account.name}"
+                logger.error(error_msg)
+                source_client.disconnect()
+                return AccountResult(account_name=account.name, success=False, error=error_msg)
+
+            try:
+                # Create migration instance
+                migration = EmailMigration(source_client, dest_client)
+
+                # Migrate all folders
+                result = migration.migrate_all_folders()
+
+                return AccountResult(
+                    account_name=account.name,
+                    success=True,
+                    migrated_count=result.get("migrated", 0),
+                    failed_count=result.get("failed", 0),
+                )
+
+            finally:
+                # Cleanup connections
+                source_client.disconnect()
+                dest_client.disconnect()
+
+        except Exception as e:
+            error_msg = f"Error processing account {account.name}: {e}"
+            logger.error(error_msg, exc_info=True)
+            return AccountResult(account_name=account.name, success=False, error=error_msg)
+
+    def _process_domain_batch(self, batch: DomainBatch, migration_id: str) -> DomainBatch:
+        """
+        Process all accounts in a domain batch.
+
+        Args:
+            batch: Domain batch to process
+            migration_id: Unique migration identifier
+
+        Returns:
+            Updated domain batch with results
+        """
+        batch.status = BatchStatus.IN_PROGRESS
+        logger.info(f"Processing domain batch: {batch.domain} ({batch.total_accounts} accounts)")
+
+        if self.progress_callback:
+            self.progress_callback(
+                0,
+                batch.total_accounts,
+                f"Starting domain batch: {batch.domain}",
+            )
+
+        batch.accounts_completed = 0
+        batch.accounts_failed = 0
+        batch.errors = []
+
+        # Process each account in the batch
+        for idx, account in enumerate(batch.accounts, 1):
+            if self.progress_callback:
+                self.progress_callback(
+                    idx - 1,
+                    batch.total_accounts,
+                    f"Processing {account.name} in {batch.domain}",
+                )
+
+            # Save checkpoint if state manager available
+            if self.state_manager:
+                try:
+                    self.state_manager.save_checkpoint(
+                        account_id=account.name,
+                        current_folder="",  # Will be updated during migration
+                        last_message_id="",
+                        migrated_count=0,
+                        failed_count=0,
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to save checkpoint for {account.name}: {e}")
+
+            # Process account
+            result = self._process_account(account, migration_id)
+
+            if result.success:
+                batch.accounts_completed += 1
+                logger.info(
+                    f"Account {account.name} completed: "
+                    f"{result.migrated_count} migrated, {result.failed_count} failed"
+                )
+            else:
+                batch.accounts_failed += 1
+                error_msg = f"Account {account.name} failed: {result.error}"
+                batch.errors.append(error_msg)
+                logger.error(error_msg)
+
+                # Check if rate limited - pause batch
+                # Note: This would need access to the clients to check is_rate_limited
+                # For now, check error message for rate limit indicators
+                if any(
+                    pattern in error_msg.upper()
+                    for pattern in ["RATE LIMIT", "THROTTLED", "OVERQUOTA", "QUOTA"]
+                ):
+                    batch.status = BatchStatus.FAILED
+                    logger.warning(f"Domain batch {batch.domain} paused due to rate limit")
+                    # Send notification if available
+                    if self.notification_service:
+                        try:
+                            self.notification_service.send_error(
+                                error_type="Domain Batch Rate Limited",
+                                message=f"Domain batch {batch.domain} paused due to rate limit on account {account.name}",
+                                account_name=account.name,
+                            )
+                        except Exception as e:
+                            logger.warning(f"Failed to send rate limit notification: {e}")
+                    break  # Stop processing this batch, continue with others
+
+                # Continue processing other accounts (don't block batch)
+
+        # Determine batch status
+        if batch.accounts_failed == batch.total_accounts:
+            batch.status = BatchStatus.FAILED
+        elif batch.accounts_completed == batch.total_accounts:
+            batch.status = BatchStatus.COMPLETED
+        else:
+            # Partial success
+            batch.status = BatchStatus.COMPLETED if batch.accounts_completed > 0 else BatchStatus.FAILED
+
+        logger.info(
+            f"Domain batch {batch.domain} completed: "
+            f"{batch.accounts_completed}/{batch.total_accounts} accounts succeeded"
+        )
+
+        # Send notification if service available
+        if self.notification_service:
+            try:
+                self.notification_service.send_domain_batch_complete(
+                    domain=batch.domain,
+                    accounts_completed=batch.accounts_completed,
+                    total_accounts=batch.total_accounts,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to send notification for {batch.domain}: {e}")
+
+        return batch
+
+    def process_batches(self, migration_id: Optional[str] = None) -> Dict[str, DomainBatch]:
+        """
+        Process all domain batches in parallel.
+
+        Args:
+            migration_id: Optional unique migration identifier (default: timestamp-based)
+
+        Returns:
+            Dictionary mapping domain to DomainBatch with results
+        """
+        if not self.domain_batches:
+            logger.warning("No domain batches to process")
+            return {}
+
+        if migration_id is None:
+            migration_id = f"migration_{int(time.time())}"
+
+        logger.info(
+            f"Starting batch processing: {len(self.domain_batches)} batches, "
+            f"concurrency={self.concurrency}"
+        )
+
+        # Process batches in parallel using ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
+            # Submit all batches
+            future_to_batch = {
+                executor.submit(self._process_domain_batch, batch, migration_id): batch
+                for batch in self.domain_batches.values()
+            }
+
+            # Process completed batches
+            for future in as_completed(future_to_batch):
+                batch = future_to_batch[future]
+                try:
+                    completed_batch = future.result()
+                    logger.info(
+                        f"Batch {completed_batch.domain} finished: "
+                        f"status={completed_batch.status.value}, "
+                        f"completed={completed_batch.accounts_completed}/{completed_batch.total_accounts}"
+                    )
+                except Exception as e:
+                    logger.error(f"Batch {batch.domain} raised exception: {e}", exc_info=True)
+                    batch.status = BatchStatus.FAILED
+                    batch.errors.append(f"Batch processing error: {e}")
+
+        # Summary
+        total_completed = sum(
+            1 for b in self.domain_batches.values() if b.status == BatchStatus.COMPLETED
+        )
+        total_failed = sum(
+            1 for b in self.domain_batches.values() if b.status == BatchStatus.FAILED
+        )
+
+        logger.info(
+            f"Batch processing complete: {total_completed} succeeded, {total_failed} failed"
+        )
+
+        return self.domain_batches
+
+    def get_batch_status(self, domain: str) -> Optional[BatchStatus]:
+        """
+        Get status of a domain batch.
+
+        Args:
+            domain: Domain name
+
+        Returns:
+            BatchStatus or None if domain not found
+        """
+        batch = self.domain_batches.get(domain)
+        return batch.status if batch else None
+
+    def get_overall_progress(self) -> Dict[str, int]:
+        """
+        Get overall progress across all batches.
+
+        Returns:
+            Dictionary with total accounts, completed, and failed counts
+        """
+        total_accounts = sum(b.total_accounts for b in self.domain_batches.values())
+        total_completed = sum(b.accounts_completed for b in self.domain_batches.values())
+        total_failed = sum(b.accounts_failed for b in self.domain_batches.values())
+
+        return {
+            "total_accounts": total_accounts,
+            "completed": total_completed,
+            "failed": total_failed,
+            "total_batches": len(self.domain_batches),
+            "completed_batches": sum(
+                1 for b in self.domain_batches.values() if b.status == BatchStatus.COMPLETED
+            ),
+            "failed_batches": sum(
+                1 for b in self.domain_batches.values() if b.status == BatchStatus.FAILED
+            ),
+        }
