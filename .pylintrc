@@ -1,0 +1,17 @@
+[MASTER]
+disable=
+    C0111,  # missing-docstring
+    C0103,  # invalid-name
+    R0903,  # too-few-public-methods
+    R0913,  # too-many-arguments
+    W0212,  # protected-access
+    C0301,  # line-too-long (handled by black)
+ignore=tests,venv,.venv,build,dist
+max-line-length=100
+
+[MESSAGES CONTROL]
+disable=missing-docstring,invalid-name,too-few-public-methods
+
+[FORMAT]
+max-line-length=100
+
