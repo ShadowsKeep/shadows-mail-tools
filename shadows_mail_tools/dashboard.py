@@ -35,11 +35,11 @@ from shadows_mail_tools.platform_utils import PlatformUtils
 
 logger = logging.getLogger(__name__)
 
-# Configure console with platform-appropriate encoding
-encoding = PlatformUtils.get_terminal_encoding()
-console = Console(encoding=encoding)
+# Configure console (rich Console handles encoding automatically)
+console = Console()
 
 # Ensure stdout/stderr use correct encoding
+encoding = PlatformUtils.get_terminal_encoding()
 if sys.stdout:
     try:
         sys.stdout.reconfigure(encoding=encoding)

@@ -137,27 +137,27 @@ class DomainBatchProcessor:
         account_migration_id = f"{migration_id}_{account.name}"
         logger.info(f"Processing account: {account.name} ({account.source_username})")
 
-            try:
-                # Create email clients with retry configuration
-                # Note: Retry config should come from config, using defaults for now
-                source_client = EmailClient(
-                    account.source_host,
-                    account.source_port,
-                    account.source_use_ssl,
-                    max_retries=3,
-                    retry_delay=1.0,
-                    backoff_multiplier=2.0,
-                    notification_service=self.notification_service,
-                )
-                dest_client = EmailClient(
-                    account.dest_host,
-                    account.dest_port,
-                    account.dest_use_ssl,
-                    max_retries=3,
-                    retry_delay=1.0,
-                    backoff_multiplier=2.0,
-                    notification_service=self.notification_service,
-                )
+        try:
+            # Create email clients with retry configuration
+            # Note: Retry config should come from config, using defaults for now
+            source_client = EmailClient(
+                account.source_host,
+                account.source_port,
+                account.source_use_ssl,
+                max_retries=3,
+                retry_delay=1.0,
+                backoff_multiplier=2.0,
+                notification_service=self.notification_service,
+            )
+            dest_client = EmailClient(
+                account.dest_host,
+                account.dest_port,
+                account.dest_use_ssl,
+                max_retries=3,
+                retry_delay=1.0,
+                backoff_multiplier=2.0,
+                notification_service=self.notification_service,
+            )
 
             # Connect to source
             if not source_client.connect(account.source_username, account.source_password):
