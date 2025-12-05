@@ -133,9 +133,17 @@ class MigrationDashboard(App):
         display: none;
     }
 
-    #mode_selector {
-        height: 3;
+    #mode_selector_container {
+        height: auto;
         border: solid $primary;
+        margin: 1;
+        padding: 1;
+        background: $primary 10%;
+    }
+
+    #config_container {
+        height: auto;
+        border: solid $accent;
         margin: 1;
         padding: 1;
     }
@@ -147,9 +155,24 @@ class MigrationDashboard(App):
         padding: 1;
     }
 
+    .operation-form {
+        display: block;
+        border: solid $accent;
+        margin: 1;
+        padding: 1;
+    }
+
+    .operation-form.hidden {
+        display: none;
+    }
+
     Input {
         width: 1fr;
         margin: 1;
+    }
+
+    #mode_selector {
+        width: 1fr;
     }
     """
 
@@ -218,12 +241,10 @@ class MigrationDashboard(App):
                 Container(
                     Label("Configuration", classes="status-label", id="config_label"),
                     Vertical(
-                        Static("Select operation mode to configure", id="config_placeholder"),
+                        Static("Select operation mode above to configure", id="config_placeholder"),
                         id="config_form",
-                        classes="hidden",
                     ),
                     id="config_container",
-                    classes="hidden",
                 ),
                 Container(
                     Label("Operation Statistics", id="stats_label", classes="status-label"),
@@ -257,12 +278,14 @@ class MigrationDashboard(App):
         self._setup_domain_table()
         self._setup_account_list()
         self._setup_mode_selector()
+        self._update_config_form()  # Show initial form
         self.set_interval(0.25, self._update_display)  # 250ms refresh rate
 
     def _setup_mode_selector(self) -> None:
         """Setup mode selector event handler."""
         mode_selector = self.query_one("#mode_selector", Select)
         mode_selector.value = OperationMode.MIGRATE
+        self.operation_mode = OperationMode.MIGRATE
 
     def on_select_changed(self, event: Select.Changed) -> None:
         """Handle mode selector change."""
@@ -275,7 +298,6 @@ class MigrationDashboard(App):
     def _update_config_form(self) -> None:
         """Update configuration form based on selected mode."""
         config_form = self.query_one("#config_form", Vertical)
-        config_container = self.query_one("#config_container", Container)
         config_label = self.query_one("#config_label", Label)
 
         # Clear existing form
@@ -285,21 +307,44 @@ class MigrationDashboard(App):
             config_label.update("Migration Configuration")
             config_form.mount(Static("Migration uses accounts from configuration file."))
             if self.batch_processor:
-                config_form.mount(Button("Start Migration", id="start_button"))
+                config_form.mount(Button("Start Migration", id="start_button", variant="success"))
             else:
-                config_form.mount(Static("No batch processor configured. Load config file first."))
+                config_form.mount(
+                    Static("No batch processor configured. Load config file with --config option.")
+                )
         elif self.operation_mode == OperationMode.BACKUP:
             config_label.update("Backup Configuration")
-            config_form.mount(Label("Backup Path:"))
-            config_form.mount(Input(placeholder="/path/to/backup", id="backup_path_input"))
-            config_form.mount(Button("Start Backup", id="start_button"))
+            config_form.mount(Static("Backup emails from configured accounts to Maildir format."))
+            config_form.mount(Label("Backup Directory Path:"))
+            backup_input = Input(
+                placeholder="/path/to/backup or C:\\backup", id="backup_path_input"
+            )
+            config_form.mount(backup_input)
+            if self.accounts:
+                config_form.mount(
+                    Static(f"Will backup {len(self.accounts)} account(s) from configuration.")
+                )
+            else:
+                config_form.mount(Static("No accounts configured. Load config file first."))
+            config_form.mount(Button("Start Backup", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.RESTORE:
             config_label.update("Restore Configuration")
-            config_form.mount(Label("Restore Path:"))
-            config_form.mount(Input(placeholder="/path/to/backup", id="restore_path_input"))
-            config_form.mount(Button("Start Restore", id="start_button"))
+            config_form.mount(Static("Restore emails from Maildir format to configured accounts."))
+            config_form.mount(Label("Backup Directory Path:"))
+            restore_input = Input(
+                placeholder="/path/to/backup or C:\\backup", id="restore_path_input"
+            )
+            config_form.mount(restore_input)
+            if self.accounts:
+                config_form.mount(
+                    Static(f"Will restore to {len(self.accounts)} account(s) from configuration.")
+                )
+            else:
+                config_form.mount(Static("No accounts configured. Load config file first."))
+            config_form.mount(Button("Start Restore", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.SYNC:
             config_label.update("Sync Configuration")
+            config_form.mount(Static("Synchronize emails between source and destination accounts."))
             config_form.mount(Label("Sync Strategy:"))
             strategy_select = Select(
                 [("One-Way", SyncStrategy.ONE_WAY), ("Incremental", SyncStrategy.INCREMENTAL)],
@@ -307,9 +352,13 @@ class MigrationDashboard(App):
                 id="sync_strategy_select",
             )
             config_form.mount(strategy_select)
-            config_form.mount(Button("Start Sync", id="start_button"))
-
-        config_container.remove_class("hidden")
+            if self.accounts:
+                config_form.mount(
+                    Static(f"Will sync {len(self.accounts)} account(s) from configuration.")
+                )
+            else:
+                config_form.mount(Static("No accounts configured. Load config file first."))
+            config_form.mount(Button("Start Sync", id="start_button", variant="success"))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle button press events."""
