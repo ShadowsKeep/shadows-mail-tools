@@ -295,70 +295,150 @@ class MigrationDashboard(App):
             mode_name = event.value.value.title()
             self.log_message(f"Operation mode changed to: {mode_name}")
 
+    def _safe_mount(self, parent, widget) -> None:
+        """Safely mount a widget, removing any existing widget with the same ID first."""
+        from textual._node_list import DuplicateIds
+        
+        if widget.id:
+            try:
+                # Try to find and remove existing widget with this ID from parent
+                try:
+                    existing = parent.query_one(f"#{widget.id}")
+                    existing.remove()
+                except Exception:
+                    # Widget not found, which is fine
+                    pass
+                # Also check app-level registry to catch any orphaned widgets
+                app_widgets = list(self.query(f"#{widget.id}"))
+                for app_widget in app_widgets:
+                    if app_widget != widget and (app_widget in parent.walk_children() or app_widget.parent == parent):
+                        app_widget.remove()
+            except Exception:
+                pass
+        
+        # Try to mount, and if we get a DuplicateIds error, force remove and retry
+        try:
+            parent.mount(widget)
+        except DuplicateIds:
+            # If we still get a duplicate ID error, force remove all widgets with this ID from parent
+            if widget.id:
+                # Get all children and remove any with matching ID
+                for child in list(parent.children):
+                    if hasattr(child, 'id') and child.id == widget.id:
+                        try:
+                            child.remove()
+                        except Exception:
+                            pass
+                # Also try to clear from NodeList directly if possible
+                # NOTE: Accessing private attributes - this may need updating if Textual's internals change
+                try:
+                    if hasattr(parent, '_nodes') and hasattr(parent._nodes, '_nodes_by_id'):
+                        parent._nodes._nodes_by_id.pop(widget.id, None)
+                except (AttributeError, TypeError):
+                    pass
+            # Retry mounting
+            try:
+                parent.mount(widget)
+            except DuplicateIds:
+                # If it still fails, log a warning but don't crash
+                logger.warning(f"Failed to mount widget with ID '{widget.id}' due to duplicate ID issue")
+                raise
+
     def _update_config_form(self) -> None:
         """Update configuration form based on selected mode."""
         config_form = self.query_one("#config_form", Vertical)
         config_label = self.query_one("#config_label", Label)
 
-        # Clear existing form
-        config_form.remove_children()
+        # Clear existing form - manually remove all children to ensure proper cleanup
+        # Remove widgets with known IDs first, then remove all remaining children
+        widget_ids_to_remove = ["start_button", "backup_path_input", "restore_path_input", "sync_strategy_select"]
+        for widget_id in widget_ids_to_remove:
+            try:
+                widget = config_form.query_one(f"#{widget_id}")
+                widget.remove()
+            except Exception:
+                # Widget not found, which is fine
+                pass
+        
+        # Remove all remaining children
+        children_list = list(config_form.children)
+        for child in children_list:
+            try:
+                child.remove()
+            except Exception:
+                pass
+        
+        # Force clear the NodeList's ID registry by accessing it directly if needed
+        # This is a workaround for Textual's remove_children() not immediately updating _nodes_by_id
+        # NOTE: Accessing private attributes - this may need updating if Textual's internals change
+        try:
+            if hasattr(config_form, '_nodes') and hasattr(config_form._nodes, '_nodes_by_id'):
+                for widget_id in widget_ids_to_remove:
+                    config_form._nodes._nodes_by_id.pop(widget_id, None)
+        except (AttributeError, TypeError):
+            # If internal structure changed, fall back to normal removal
+            pass
 
         if self.operation_mode == OperationMode.MIGRATE:
             config_label.update("Migration Configuration")
-            config_form.mount(Static("Migration uses accounts from configuration file."))
+            self._safe_mount(config_form, Static("Migration uses accounts from configuration file."))
             if self.batch_processor:
-                config_form.mount(Button("Start Migration", id="start_button", variant="success"))
+                self._safe_mount(config_form, Button("Start Migration", id="start_button", variant="success"))
             else:
-                config_form.mount(
+                self._safe_mount(
+                    config_form,
                     Static("No batch processor configured. Load config file with --config option.")
                 )
         elif self.operation_mode == OperationMode.BACKUP:
             config_label.update("Backup Configuration")
-            config_form.mount(Static("Backup emails from configured accounts to Maildir format."))
-            config_form.mount(Label("Backup Directory Path:"))
+            self._safe_mount(config_form, Static("Backup emails from configured accounts to Maildir format."))
+            self._safe_mount(config_form, Label("Backup Directory Path:"))
             backup_input = Input(
                 placeholder="/path/to/backup or C:\\backup", id="backup_path_input"
             )
-            config_form.mount(backup_input)
+            self._safe_mount(config_form, backup_input)
             if self.accounts:
-                config_form.mount(
+                self._safe_mount(
+                    config_form,
                     Static(f"Will backup {len(self.accounts)} account(s) from configuration.")
                 )
             else:
-                config_form.mount(Static("No accounts configured. Load config file first."))
-            config_form.mount(Button("Start Backup", id="start_button", variant="success"))
+                self._safe_mount(config_form, Static("No accounts configured. Load config file first."))
+            self._safe_mount(config_form, Button("Start Backup", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.RESTORE:
             config_label.update("Restore Configuration")
-            config_form.mount(Static("Restore emails from Maildir format to configured accounts."))
-            config_form.mount(Label("Backup Directory Path:"))
+            self._safe_mount(config_form, Static("Restore emails from Maildir format to configured accounts."))
+            self._safe_mount(config_form, Label("Backup Directory Path:"))
             restore_input = Input(
                 placeholder="/path/to/backup or C:\\backup", id="restore_path_input"
             )
-            config_form.mount(restore_input)
+            self._safe_mount(config_form, restore_input)
             if self.accounts:
-                config_form.mount(
+                self._safe_mount(
+                    config_form,
                     Static(f"Will restore to {len(self.accounts)} account(s) from configuration.")
                 )
             else:
-                config_form.mount(Static("No accounts configured. Load config file first."))
-            config_form.mount(Button("Start Restore", id="start_button", variant="success"))
+                self._safe_mount(config_form, Static("No accounts configured. Load config file first."))
+            self._safe_mount(config_form, Button("Start Restore", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.SYNC:
             config_label.update("Sync Configuration")
-            config_form.mount(Static("Synchronize emails between source and destination accounts."))
-            config_form.mount(Label("Sync Strategy:"))
+            self._safe_mount(config_form, Static("Synchronize emails between source and destination accounts."))
+            self._safe_mount(config_form, Label("Sync Strategy:"))
             strategy_select = Select(
                 [("One-Way", SyncStrategy.ONE_WAY), ("Incremental", SyncStrategy.INCREMENTAL)],
                 value=SyncStrategy.INCREMENTAL,
                 id="sync_strategy_select",
             )
-            config_form.mount(strategy_select)
+            self._safe_mount(config_form, strategy_select)
             if self.accounts:
-                config_form.mount(
+                self._safe_mount(
+                    config_form,
                     Static(f"Will sync {len(self.accounts)} account(s) from configuration.")
                 )
             else:
-                config_form.mount(Static("No accounts configured. Load config file first."))
-            config_form.mount(Button("Start Sync", id="start_button", variant="success"))
+                self._safe_mount(config_form, Static("No accounts configured. Load config file first."))
+            self._safe_mount(config_form, Button("Start Sync", id="start_button", variant="success"))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle button press events."""
@@ -569,7 +649,11 @@ class MigrationDashboard(App):
 
     def _start_backup(self) -> None:
         """Start backup operation."""
-        backup_path_input = self.query_one("#backup_path_input", Input, allow_none=True)
+        try:
+            backup_path_input = self.query_one("#backup_path_input", Input)
+        except Exception:
+            backup_path_input = None
+        
         if not backup_path_input or not backup_path_input.value:
             self.log_message("Backup path is required", "error")
             return
@@ -595,7 +679,11 @@ class MigrationDashboard(App):
 
     def _start_restore(self) -> None:
         """Start restore operation."""
-        restore_path_input = self.query_one("#restore_path_input", Input, allow_none=True)
+        try:
+            restore_path_input = self.query_one("#restore_path_input", Input)
+        except Exception:
+            restore_path_input = None
+        
         if not restore_path_input or not restore_path_input.value:
             self.log_message("Restore path is required", "error")
             return
@@ -623,9 +711,12 @@ class MigrationDashboard(App):
 
     def _start_sync(self) -> None:
         """Start sync operation."""
-        strategy_select = self.query_one("#sync_strategy_select", Select, allow_none=True)
-        if strategy_select:
+        try:
+            strategy_select = self.query_one("#sync_strategy_select", Select)
             self.sync_strategy = strategy_select.value
+        except Exception:
+            # Strategy select not found, use default
+            pass
 
         if not self.accounts:
             self.log_message("No accounts configured for sync", "error")
@@ -658,10 +749,12 @@ class MigrationDashboard(App):
             if not worker.is_cancelled:
                 self.log_message("Migration complete!", "success")
                 if self.notification_service:
-                    self.notification_service.send_account_completion(
+                    total = self.completed_messages + self.failed_messages
+                    self.notification_service.send_account_complete(
                         account_name="All accounts",
-                        migrated_count=self.completed_messages,
-                        failed_count=self.failed_messages,
+                        migrated=self.completed_messages,
+                        failed=self.failed_messages,
+                        total=total if total > 0 else self.total_messages,
                     )
                 self.is_migrating = False
 
@@ -723,10 +816,11 @@ class MigrationDashboard(App):
             if not worker.is_cancelled:
                 self.log_message(f"Backup complete! Total: {total_exported} messages", "success")
                 if self.notification_service:
-                    self.notification_service.send_account_completion(
+                    self.notification_service.send_account_complete(
                         account_name="Backup",
-                        migrated_count=total_exported,
-                        failed_count=0,
+                        migrated=total_exported,
+                        failed=0,
+                        total=total_exported,
                     )
                 self.is_migrating = False
 
@@ -788,10 +882,11 @@ class MigrationDashboard(App):
             if not worker.is_cancelled:
                 self.log_message(f"Restore complete! Total: {total_imported} messages", "success")
                 if self.notification_service:
-                    self.notification_service.send_account_completion(
+                    self.notification_service.send_account_complete(
                         account_name="Restore",
-                        migrated_count=total_imported,
-                        failed_count=0,
+                        migrated=total_imported,
+                        failed=0,
+                        total=total_imported,
                     )
                 self.is_migrating = False
 
@@ -863,10 +958,11 @@ class MigrationDashboard(App):
             if not worker.is_cancelled:
                 self.log_message(f"Sync complete! Total: {total_synced} messages", "success")
                 if self.notification_service:
-                    self.notification_service.send_account_completion(
+                    self.notification_service.send_account_complete(
                         account_name="Sync",
-                        migrated_count=total_synced,
-                        failed_count=0,
+                        migrated=total_synced,
+                        failed=0,
+                        total=total_synced,
                     )
                 self.is_migrating = False
 

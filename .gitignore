@@ -46,7 +46,13 @@ Thumbs.db
 
 # Project specific
 *.log
+*.log.*
+logs/
 .braingrid/
 
 # Configuration
 config.yaml
+
+# Backup files
+/backup/
+/backup/*

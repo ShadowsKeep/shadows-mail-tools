@@ -11,14 +11,13 @@ from shadows_mail_tools.config_schema import AccountConfig, Config
 from shadows_mail_tools.credential_provider import CredentialProvider
 from shadows_mail_tools.dashboard import run_dashboard
 from shadows_mail_tools.domain_batch_processor import DomainBatchProcessor
+from shadows_mail_tools.logging_config import get_log_file_path, setup_logging
 from shadows_mail_tools.maildir_operations import MaildirBackup, MaildirRestore
 from shadows_mail_tools.notification_service import NotificationService
 from shadows_mail_tools.state_manager import StateManager
 from shadows_mail_tools.sync_operations import SyncOperation, SyncStrategy
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+# Logger will be configured in CLI group function
 logger = logging.getLogger(__name__)
 
 # Default config location
@@ -98,9 +97,41 @@ def load_credentials_for_account(
 
 @click.group()
 @click.version_option(version="0.1.0")
-def cli():
+@click.option(
+    "--log-file",
+    type=click.Path(),
+    default=None,
+    help="Path to log file (default: ~/.shadows-mail-tools/logs/shadows-mail-tools.log)",
+)
+@click.option(
+    "--log-level",
+    type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], case_sensitive=False),
+    default="INFO",
+    help="Logging level (default: INFO)",
+)
+@click.pass_context
+def cli(ctx, log_file, log_level):
     """Shadows Mail Tools - Email migration, backup, restore, and sync."""
-    pass
+    # Ensure context object exists
+    ctx.ensure_object(dict)
+    
+    # Convert log level string to logging constant
+    log_level_map = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+        "CRITICAL": logging.CRITICAL,
+    }
+    log_level_int = log_level_map.get(log_level.upper(), logging.INFO)
+    
+    # Setup logging with file output
+    log_file_path = Path(log_file) if log_file else None
+    setup_logging(log_level=log_level_int, log_file=log_file_path)
+    
+    # Store in context for subcommands
+    ctx.obj["log_file"] = log_file_path
+    ctx.obj["log_level"] = log_level_int
 
 
 @cli.command()
@@ -114,6 +145,10 @@ def cli():
 def dashboard(config: Optional[str]):
     """Launch the interactive terminal dashboard."""
     try:
+        # Log file location info
+        log_file = get_log_file_path()
+        logger.info(f"Log file: {log_file}")
+        
         # Load config if provided
         batch_processor = None
         accounts = None

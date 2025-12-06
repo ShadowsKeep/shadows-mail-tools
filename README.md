@@ -6,7 +6,7 @@ A comprehensive Python terminal dashboard for email migration, backup, restore, 
 
 ### Core Functionality
 
-- **Interactive Terminal Dashboard** - Real-time migration monitoring with Textual framework
+- **Interactive Terminal Dashboard** - Real-time operation monitoring with Textual framework supporting migrate, backup, restore, and sync modes
 - **Email Migration** - Migrate emails between IMAP servers with folder structure preservation
 - **Domain Batch Processing** - Process multiple accounts grouped by domain in parallel
 - **Backup & Restore** - Export to Maildir++ format and restore with full metadata preservation
@@ -53,11 +53,71 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
+## Quick Start
+
+1. **Create a configuration file** (see `example_config.yaml`):
+
+   ```bash
+   cp example_config.yaml ~/.shadows-mail-tools/config.yaml
+   # Edit with your account details
+   ```
+
+2. **Launch the dashboard**:
+
+   ```bash
+   python -m shadows_mail_tools.cli dashboard --config ~/.shadows-mail-tools/config.yaml
+   ```
+
+   Or use the default config location:
+
+   ```bash
+   # Place config at ~/.shadows-mail-tools/config.yaml
+   python -m shadows_mail_tools.cli dashboard
+   ```
+
+3. **Select operation mode** from the dropdown (Migrate, Backup, Restore, or Sync)
+
+4. **Configure and start** your operation
+
+5. **Monitor progress** with interactive controls:
+   - `p` - Pause/Resume
+   - `s` - Stop gracefully
+   - `r` - Retry failed accounts
+   - `d` - Toggle domain/account view
+   - `q` - Quit
+
 ## Configuration
 
-Create a configuration file at `~/.shadows-mail-tools/config.yaml` or specify a custom path with `--config`.
+**The dashboard requires a configuration file to function.** Without it, you'll see a message to load configuration.
 
-See `example_config.yaml` for a complete example. Key sections:
+Create your config file at `~/.shadows-mail-tools/config.yaml` or specify a custom path with `--config`.
+
+See `example_config.yaml` for a complete example with all available options.
+
+### Minimum Required Configuration
+
+For the dashboard to work, you need at least:
+
+```yaml
+settings:
+  concurrency: 3
+
+accounts:
+  - name: "account1"
+    source_host: "imap.source.com"
+    source_port: 993
+    source_username: "user@source.com"
+    source_password: "password"
+    source_use_ssl: true
+    dest_host: "imap.dest.com"
+    dest_port: 993
+    dest_username: "user@dest.com"
+    dest_password: "password"
+    dest_use_ssl: true
+    domain: "source.com"
+```
+
+### Configuration Sections
 
 ### Settings
 
@@ -105,24 +165,101 @@ Or use presets for Gmail, Outlook, or Yahoo.
 
 ### Interactive Dashboard
 
-Launch the interactive terminal dashboard:
+**IMPORTANT:** The dashboard requires a configuration file to enable all operation modes.
+
+Launch the dashboard with a configuration file:
 
 ```bash
+python -m shadows_mail_tools.cli dashboard --config config.yaml
+```
+
+Or use the default config location:
+
+```bash
+# Place config at ~/.shadows-mail-tools/config.yaml
 python -m shadows_mail_tools.cli dashboard
 ```
 
-Or with a configuration file:
+**Without a config file**, the dashboard will show limited functionality with a message to load configuration.
 
-```bash
-python -m shadows_mail_tools.cli dashboard --config /path/to/config.yaml
-```
+**With a config file**, you'll see:
+- Operation Mode selector (Migrate, Backup, Restore, Sync)
+- Mode-specific configuration forms
+- Domain batch view
+- Real-time progress tracking
+- Full interactive controls
+
+### Dashboard Operation Modes
+
+Once the dashboard is running with a config file, use the **Operation Mode** dropdown to select your desired operation:
+
+#### Migrate Mode
+
+1. Select "Migrate" from the Operation Mode dropdown
+2. The dashboard will use accounts from your config file
+3. Click "Start Migration" to begin
+4. Monitor progress in Domain Batch View or Account View (toggle with 'd' key)
+
+**What it does:**
+- Migrates emails between source and destination accounts
+- Uses accounts from configuration file
+- Processes accounts in domain batches
+- Shows domain batch progress and per-account status
+
+#### Backup Mode
+
+1. Select "Backup" from the Operation Mode dropdown
+2. Enter the backup directory path (e.g., `/home/user/email-backups` or `C:\Users\User\email-backups`)
+3. Click "Start Backup" to export emails to Maildir++ format
+4. Monitor files being written in the activity log
+
+**What it does:**
+- Exports emails to Maildir++ format
+- Backs up all configured accounts
+- Preserves folder structure and IMAP flags
+- Creates organized directory structure per account
+
+#### Restore Mode
+
+1. Select "Restore" from the Operation Mode dropdown
+2. Enter the backup directory path containing Maildir++ files
+3. The dashboard will use destination accounts from your config
+4. Click "Start Restore" to import emails back to IMAP
+5. Monitor folder recreation and message uploads
+
+**What it does:**
+- Imports emails from Maildir++ format
+- Restores to configured destination accounts
+- Recreates folder structure and restores flags
+- Preserves original message metadata
+
+#### Sync Mode
+
+1. Select "Sync" from the Operation Mode dropdown
+2. Choose sync strategy (One-way or Incremental)
+3. Click "Start Sync" to synchronize accounts
+4. Monitor only new messages being processed (for incremental)
+
+**What it does:**
+- Synchronizes emails between accounts
+- Supports One-Way (source → destination) or Incremental (only new messages) strategies
+- Syncs all configured accounts
+- Tracks sync state to prevent duplicates
 
 **Dashboard Controls:**
-- `p` - Pause/Resume migration
-- `s` - Stop migration gracefully
-- `r` - Retry failed accounts
+- `p` - Pause/Resume operation
+- `s` - Stop operation gracefully
+- `r` - Retry failed accounts (migrate mode)
 - `d` - Toggle between domain batch view and account view
 - `q` - Quit application
+
+**Dashboard Features:**
+- Real-time progress tracking with mode-appropriate metrics
+- Domain batch view showing progress per domain
+- Account-level status view
+- Live operation log with timestamps
+- Statistics panel (total, completed, failed, remaining, throughput)
+- Discord notifications for operation completion and errors
 
 ### Migration Command
 
@@ -179,6 +316,66 @@ python -m shadows_mail_tools.cli sync \
   --strategy incremental  # or "one-way" \
   --account account1  # Optional: sync specific account
 ```
+
+## Troubleshooting
+
+### Dashboard shows "No batch processor configured"
+
+**Problem:** Dashboard launched without configuration file.
+
+**Solution:** 
+
+```bash
+# Create a config file (see example_config.yaml)
+python -m shadows_mail_tools.cli dashboard --config /path/to/config.yaml
+```
+
+### Operation mode selector not visible
+
+**Problem:** Configuration file not loaded or invalid.
+
+**Solution:**
+
+1. Verify config file exists and is valid YAML
+2. Check config file has `accounts` section with at least one account
+3. Run with --config flag explicitly:
+   ```bash
+   python -m shadows_mail_tools.cli dashboard --config config.yaml
+   ```
+
+### "Please fill in all fields" error
+
+**Problem:** Required fields missing for selected operation mode.
+
+**Solution:**
+
+- **Backup mode**: Requires backup directory path
+- **Restore mode**: Requires restore directory path
+- **Sync mode**: Requires sync strategy selection
+- **Migrate mode**: Requires valid config file with accounts
+
+### Dashboard shows limited functionality
+
+**Problem:** Dashboard launched without `--config` flag and no default config found.
+
+**Solution:**
+
+1. Create config file at `~/.shadows-mail-tools/config.yaml`, or
+2. Use `--config` flag to specify config file path:
+   ```bash
+   python -m shadows_mail_tools.cli dashboard --config /path/to/config.yaml
+   ```
+
+### Invalid configuration file
+
+**Problem:** YAML syntax errors or missing required fields.
+
+**Solution:**
+
+1. Validate YAML syntax using an online YAML validator
+2. Check that `accounts` section exists with at least one account
+3. Verify all required fields are present (see Minimum Required Configuration above)
+4. Compare with `example_config.yaml` for correct structure
 
 ## Credential Management
 
@@ -368,7 +565,7 @@ Test coverage includes:
 ### Components
 
 1. **CLI** (`cli.py`) - Command-line interface using Click
-2. **Dashboard** (`dashboard.py`) - Interactive Textual-based UI
+2. **Dashboard** (`dashboard.py`) - Interactive Textual-based UI with multi-mode operation support (migrate, backup, restore, sync)
 3. **Email Client** (`email_client.py`) - IMAP operations with retry logic
 4. **Migration** (`migration.py`) - Core migration logic
 5. **Domain Batch Processor** (`domain_batch_processor.py`) - Parallel batch processing
@@ -385,7 +582,7 @@ Test coverage includes:
 4. **Migration** → Parallel processing with progress tracking
 5. **State Persistence** → Checkpoints saved periodically
 6. **Notifications** → Discord webhooks for events
-7. **Dashboard** → Real-time UI updates
+7. **Dashboard** → Real-time UI updates with mode-specific views and progress tracking
 
 ## Requirements
 

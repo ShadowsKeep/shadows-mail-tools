@@ -36,6 +36,44 @@ def _get_hostname() -> str:
         return "localhost"
 
 
+def _sanitize_filename_for_windows(filename: str) -> str:
+    """
+    Sanitize Maildir filename for Windows (replace invalid characters).
+    
+    Windows doesn't allow: < > : " | ? * \\
+    Maildir format uses ':' which is invalid on Windows.
+    We replace ':' with ';' which is valid on Windows.
+    
+    Args:
+        filename: Original Maildir filename
+        
+    Returns:
+        Windows-safe filename
+    """
+    if PlatformUtils.is_windows():
+        # Replace colon with semicolon (valid on Windows, can be converted back)
+        return filename.replace(":", ";")
+    return filename
+
+
+def _restore_filename_from_windows(filename: str) -> str:
+    """
+    Restore Maildir filename from Windows-safe format.
+    
+    Converts ';' back to ':' for proper Maildir format.
+    
+    Args:
+        filename: Windows-safe filename
+        
+    Returns:
+        Original Maildir filename format
+    """
+    if PlatformUtils.is_windows():
+        # Convert semicolon back to colon
+        return filename.replace(";", ":")
+    return filename
+
+
 def _generate_maildir_filename(flags: str = "") -> str:
     """
     Generate unique Maildir filename.
@@ -45,6 +83,7 @@ def _generate_maildir_filename(flags: str = "") -> str:
 
     Returns:
         Maildir filename in format: {timestamp}.M{microseconds}P{pid}.{hostname}:2,{flags}
+        On Windows, colon is replaced with semicolon for filename compatibility
     """
     timestamp = int(time.time())
     microseconds = int((time.time() - timestamp) * 1000000)
@@ -54,8 +93,9 @@ def _generate_maildir_filename(flags: str = "") -> str:
     filename = f"{timestamp}.M{microseconds}P{pid}.{hostname}"
     if flags:
         filename += f":2,{flags}"
-
-    return filename
+    
+    # Sanitize for Windows if needed (replace : with ;)
+    return _sanitize_filename_for_windows(filename)
 
 
 def _convert_imap_flags_to_maildir(imap_flags: List[str]) -> str:
@@ -175,9 +215,11 @@ class MaildirBackup:
                 for file_path in subdir_path.iterdir():
                     if file_path.is_file():
                         # Remove flags from filename for comparison
+                        # Handle both : (standard) and ; (Windows-safe) separators
                         filename = file_path.name
-                        if ":" in filename:
-                            filename = filename.split(":")[0]
+                        separator = ":" if ":" in filename else (";" if ";" in filename else None)
+                        if separator:
+                            filename = filename.split(separator)[0]
                         existing.add(filename)
         return existing
 
@@ -288,10 +330,16 @@ class MaildirBackup:
             return {"exported": 0, "skipped": 0, "failed": 0}
 
         try:
+            # Validate folder name before attempting to select
+            if not folder or folder == "." or len(folder.strip()) == 0:
+                logger.warning(f"Skipping invalid folder name: {repr(folder)}")
+                return {"exported": 0, "skipped": 0, "failed": 0}
+            
             # Select folder
-            status, _ = client.connection.select(folder, readonly=True)
+            status, response = client.connection.select(folder, readonly=True)
             if status != "OK":
-                logger.error(f"Failed to select folder: {folder}")
+                error_msg = response[0].decode('utf-8', errors='replace') if isinstance(response, tuple) and len(response) > 0 and isinstance(response[0], bytes) else str(response)
+                logger.error(f"Failed to select folder '{folder}': {error_msg}")
                 return {"exported": 0, "skipped": 0, "failed": 0}
 
             # Get message count
@@ -344,7 +392,9 @@ class MaildirBackup:
 
                     # Check if file already exists (incremental backup)
                     if self.incremental:
-                        filename_base = filename.split(":")[0] if ":" in filename else filename
+                        # Extract base filename (before separator) - handle both : and ; (Windows)
+                        separator = ":" if ":" in filename else (";" if ";" in filename else None)
+                        filename_base = filename.split(separator)[0] if separator else filename
                         if filename_base in self._existing_files:
                             skipped += 1
                             continue
@@ -410,12 +460,35 @@ class MaildirBackup:
         folders = client.list_folders()
         results = {}
 
-        for folder in folders:
-            if progress_callback:
-                progress_callback(folder, 0, len(folders))
+        if not folders:
+            logger.warning("No folders found to export")
+            return results
 
-            result = self.export_to_maildir(client, folder, progress_callback)
-            results[folder] = result
+        logger.info(f"Found {len(folders)} folder(s) to export")
+        
+        for folder_idx, folder in enumerate(folders, 1):
+            try:
+                if progress_callback:
+                    progress_callback(folder, folder_idx - 1, len(folders))
+
+                # Create a wrapper callback that adapts the signature
+                # export_to_maildir expects: (current: int, total: int, message: str)
+                # export_all_folders provides: (folder: str, current: int, total: int)
+                # We need to wrap it so export_to_maildir's callback signature matches
+                folder_callback = None
+                if progress_callback:
+                    # Capture folder name in closure
+                    folder_name = folder
+                    def folder_progress_wrapper(current: int, total: int, message: str):
+                        """Wrapper that adapts callback signature from export_to_maildir to export_all_folders."""
+                        # Call the outer callback with folder name and current/total from message progress
+                        progress_callback(folder_name, current, total)
+                    folder_callback = folder_progress_wrapper
+                result = self.export_to_maildir(client, folder, folder_callback)
+                results[folder] = result
+            except Exception as e:
+                logger.error(f"Error exporting folder '{folder}': {e}", exc_info=True)
+                results[folder] = {"exported": 0, "skipped": 0, "failed": 0}
 
         return results
 
@@ -435,15 +508,20 @@ class MaildirRestore:
     def _parse_maildir_filename(self, filename: str) -> Tuple[str, str]:
         """
         Parse Maildir filename to extract base name and flags.
+        
+        Handles both standard format (:) and Windows-safe format (;).
 
         Args:
-            filename: Maildir filename
+            filename: Maildir filename (may use ; instead of : on Windows)
 
         Returns:
             Tuple of (base_filename, flags)
         """
-        if ":" in filename:
-            parts = filename.split(":")
+        # Check for both colon (standard) and semicolon (Windows-safe)
+        separator = ":" if ":" in filename else (";" if ";" in filename else None)
+        
+        if separator:
+            parts = filename.split(separator)
             base = parts[0]
             flags_part = parts[1] if len(parts) > 1 else ""
             # Extract flags (format: "2,SF")

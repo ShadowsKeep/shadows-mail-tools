@@ -342,16 +342,121 @@ class EmailClient:
             return []
 
         def _list():
+            # Try different LIST commands - some servers need explicit pattern
+            # First try: list() - lists all folders
+            # Second try: list('', '*') - explicit pattern for all folders
             status, folders = self.connection.list()
-            if status == "OK":
+            
+            # If first attempt fails or returns empty, try with explicit pattern
+            if status != "OK" or not folders:
+                logger.debug(f"Initial LIST returned status={status}, trying with explicit pattern...")
+                try:
+                    status, folders = self.connection.list('', '*')
+                except Exception as e:
+                    logger.debug(f"LIST with pattern failed: {e}, using original result")
+            
+            if status == "OK" and folders:
+                logger.info(f"LIST command returned {len(folders)} folder entries")
                 folder_names = []
-                for folder in folders:
-                    # Parse folder string (format: '(\\HasNoChildren) "/" "INBOX"')
-                    if isinstance(folder, bytes):
-                        parts = folder.decode().split('"')
-                        if len(parts) >= 3:
-                            folder_names.append(parts[-2])
+                for idx, folder in enumerate(folders):
+                    try:
+                        # Parse folder string (format: '(\\HasNoChildren) "/" "INBOX"')
+                        if isinstance(folder, bytes):
+                            folder_str = folder.decode('utf-8', errors='replace')
+                        else:
+                            folder_str = str(folder)
+                        
+                        logger.info(f"Folder entry {idx + 1}: {folder_str}")
+                        
+                        # Extract folder name from IMAP LIST response
+                        # Format can vary:
+                        # 1. '(\\HasNoChildren) "/" "INBOX"' (quoted, with separator)
+                        # 2. '"/" "INBOX"' (quoted, simple)
+                        # 3. '(\\HasNoChildren) "." INBOX' (unquoted, with dot separator) - THIS SERVER'S FORMAT
+                        # 4. '(\\HasNoChildren) "." "INBOX"' (quoted, with dot separator)
+                        
+                        folder_name = None
+                        parsed = False
+                        
+                        # Strategy 1: Handle unquoted format with dot separator (this server's format)
+                        # Format: '(\HasNoChildren) "." INBOX' or '(\HasNoChildren) "." INBOX.recuring'
+                        # The separator is ' "." ' (space, dot in quotes, space) followed by folder name
+                        # Check this FIRST since it's what this server uses
+                        if ' "." ' in folder_str:
+                            logger.debug(f"Found unquoted dot format, splitting by ' \"\" '")
+                            parts = folder_str.split(' "." ')
+                            logger.debug(f"Split result: {parts}")
+                            if len(parts) >= 2:
+                                # Last part is the folder name
+                                folder_name = parts[-1].strip()
+                                logger.debug(f"Extracted folder name (before cleanup): {repr(folder_name)}")
+                                # Remove any trailing whitespace, quotes, or parentheses
+                                folder_name = folder_name.strip('"').strip(')').strip()
+                                logger.debug(f"Extracted folder name (after cleanup): {repr(folder_name)}")
+                                if folder_name and folder_name != "." and len(folder_name) > 0:
+                                    folder_names.append(folder_name)
+                                    logger.info(f"Added folder (unquoted dot format): {folder_name}")
+                                    parsed = True
+                                else:
+                                    logger.warning(f"Folder name '{folder_name}' is invalid after cleanup")
+                            else:
+                                logger.warning(f"Split by ' \"\" ' resulted in {len(parts)} parts, expected >= 2")
+                        else:
+                            logger.debug(f"String does not contain ' \"\" ' pattern")
+                        
+                        # Strategy 2: Try quoted format (for other servers) - but skip if we already found one
+                        if not parsed:
+                            # Only try quoted format if there are actual quotes AND we haven't parsed yet
+                            # Be careful not to match the ' "." ' separator itself
+                            quoted_parts = [p for p in folder_str.split('"') if p.strip() and p.strip() not in ['/', '.']]
+                            if len(quoted_parts) >= 2 and ' "." ' not in folder_str:
+                                # This is a different format (quoted with slash separator)
+                                folder_name = quoted_parts[-1].strip()
+                                if folder_name and folder_name != "." and len(folder_name.strip()) > 0:
+                                    folder_names.append(folder_name)
+                                    logger.info(f"Added folder (quoted format): {folder_name}")
+                                    parsed = True
+                        
+                        # Strategy 3: Fallback - extract last word that's not a flag or separator
+                        if not parsed:
+                            logger.debug(f"Standard parsing failed for entry {idx + 1}, trying fallback: {folder_str[:200]}")
+                            # Find the last meaningful word (not flags, not separators)
+                            words = folder_str.split()
+                            # Look backwards for folder name (usually after flags and separator)
+                            skip_tokens = ['/', '.', '\\HasNoChildren', '\\HasChildren', '\\Noselect', 
+                                          '\\UnMarked', '\\Marked', '\\Archive', '\\Trash', '\\Drafts', 
+                                          '\\Sent', '\\Junk', '"."']
+                            for word in reversed(words):
+                                word_clean = word.strip('()"')
+                                if word_clean and word_clean not in skip_tokens:
+                                    # Check if it looks like a folder name (not starting with backslash)
+                                    if len(word_clean) > 0 and not word_clean.startswith('\\'):
+                                        folder_names.append(word_clean)
+                                        logger.info(f"Added folder (fallback word parse): {word_clean}")
+                                        parsed = True
+                                        break
+                            
+                            if not parsed:
+                                logger.warning(f"Could not parse folder entry {idx + 1}: {folder_str[:200]}")
+                    except Exception as e:
+                        logger.error(f"Error parsing folder entry {idx + 1}: {e}, folder data: {repr(folder)[:200]}")
+                        continue
+                
+                logger.info(f"Successfully parsed {len(folder_names)} folder(s) from {len(folders)} entries")
+                if folder_names:
+                    logger.info(f"Folders found: {', '.join(folder_names)}")
                 return folder_names
+            else:
+                logger.warning(f"LIST command failed or returned no folders: status={status}, folders={folders}")
+                # Fallback: Try to access INBOX directly as it's almost always available
+                logger.info("Attempting fallback: checking if INBOX is accessible...")
+                try:
+                    inbox_status, _ = self.connection.select("INBOX", readonly=True)
+                    if inbox_status == "OK":
+                        logger.info("INBOX is accessible, adding it to folder list")
+                        return ["INBOX"]
+                except Exception as e:
+                    logger.debug(f"INBOX fallback failed: {e}")
             return []
 
         try:
@@ -479,7 +584,17 @@ class EmailClient:
         """Disconnect from the email server."""
         if self.connection:
             try:
-                self.connection.close()
+                # Try to close the selected mailbox first (only works if in SELECTED state)
+                # If we're in AUTH state (e.g., folder selection failed), this will fail
+                # but that's okay - we can still logout
+                try:
+                    self.connection.close()
+                except Exception as close_error:
+                    # Close failed (likely because we're not in SELECTED state)
+                    # This is expected if folder selection failed, so we just log at debug level
+                    logger.debug(f"Could not close mailbox (connection may not be in SELECTED state): {close_error}")
+                
+                # Always try to logout, regardless of close() result
                 self.connection.logout()
             except Exception as e:
                 logger.error(f"Error disconnecting: {e}")
