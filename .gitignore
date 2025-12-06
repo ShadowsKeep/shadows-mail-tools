@@ -54,5 +54,4 @@ logs/
 config.yaml
 
 # Backup files
-/backup/
-/backup/*
+backups/*
