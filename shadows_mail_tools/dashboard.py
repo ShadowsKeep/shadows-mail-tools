@@ -312,8 +312,14 @@ class MigrationDashboard(App):
         self.current_account: Optional[str] = None
         self.current_domain: Optional[str] = None
         self.current_folder: Optional[str] = None
-        # Track folder-level progress: folder_name -> {domain, fetched, total, migrated, failed, status}
+        # Track folder-level progress: folder_key -> {account, source_domain, dest_domain, folder, fetched, total, migrated, failed, status}
         self.folder_progress: Dict[str, Dict[str, any]] = {}
+        # Map account names to account configs for lookup (handle duplicates by using source_username as key)
+        self._account_map: Dict[str, AccountConfig] = {}
+        if self.accounts:
+            for acc in self.accounts:
+                # Use source_username as key since account names can be duplicates
+                self._account_map[acc.source_username] = acc
         # Flag to prevent concurrent table updates
         self._table_updating = False
 
@@ -583,10 +589,12 @@ class MigrationDashboard(App):
     def _setup_domain_table(self) -> None:
         """Setup domain batch table with responsive columns."""
         table = self.query_one("#domain_table", DataTable)
-        # Show individual folders with their progress
+        # Show individual folders with their progress including account and domain info
         table.add_columns(
+            "Account",
+            "Source Domain",
+            "Dest Domain",
             "Folder",
-            "Domain",
             "Fetched",
             "Migrated",
             "Total",
@@ -601,14 +609,20 @@ class MigrationDashboard(App):
 
     def _update_display(self) -> None:
         """Update dashboard display at 250ms intervals."""
-        if not self.is_migrating:
+        # Allow updates if migrating OR if there's folder progress data to display
+        # This ensures the table updates even if is_migrating flag gets reset incorrectly
+        has_progress_data = len(self.folder_progress) > 0
+        
+        if not self.is_migrating and not has_progress_data:
             return
 
         try:
-            # Update statistics
-            self._update_statistics()
+            # Update statistics (only if migrating, to avoid unnecessary work)
+            if self.is_migrating:
+                self._update_statistics()
 
-            # Update view based on current mode
+            # Always update view if there's progress data or if migrating
+            # This ensures the domain table shows data even if is_migrating flag is incorrect
             if self.view_mode == "domain":
                 self._update_domain_table()
             else:
@@ -629,43 +643,8 @@ class MigrationDashboard(App):
     
     def _update_statistics(self) -> None:
         """Update statistics panel."""
-        # #region agent log
-        import json
-        import os
-        try:
-            with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                f.write(json.dumps({
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A",
-                    "location": "dashboard.py:618",
-                    "message": "_update_statistics entry",
-                    "data": {
-                        "is_mounted": hasattr(self, '_mounted') and self._mounted,
-                        "has_screen": hasattr(self, 'screen') and self.screen is not None,
-                        "widgets_count": len(list(self.query("#stats_label"))) if hasattr(self, 'query') else -1
-                    },
-                    "timestamp": int(time.time() * 1000)
-                }) + "\n")
-        except: pass
-        # #endregion
-        
         # Early return if app is not mounted - widgets may not be accessible yet
         if not hasattr(self, '_mounted') or not self._mounted:
-            # #region agent log
-            try:
-                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                    f.write(json.dumps({
-                        "sessionId": "debug-session",
-                        "runId": "run1",
-                        "hypothesisId": "A",
-                        "location": "dashboard.py:647",
-                        "message": "_update_statistics early return - not mounted",
-                        "data": {},
-                        "timestamp": int(time.time() * 1000)
-                    }) + "\n")
-            except: pass
-            # #endregion
             return
         
         total = self.total_messages
@@ -681,54 +660,9 @@ class MigrationDashboard(App):
                 throughput = (completed / elapsed) * 60  # messages per minute
 
         # Update labels based on operation mode with Rich formatting
-        # #region agent log
-        try:
-            with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                stats_label_exists = len(list(self.query("#stats_label"))) > 0
-                f.write(json.dumps({
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "B",
-                    "location": "dashboard.py:633",
-                    "message": "Before query_one stats_label",
-                    "data": {
-                        "stats_label_exists": stats_label_exists,
-                        "all_widgets": [w.id for w in self.query("*") if hasattr(w, 'id') and w.id]
-                    },
-                    "timestamp": int(time.time() * 1000)
-                }) + "\n")
-        except Exception as e:
-            try:
-                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                    f.write(json.dumps({
-                        "sessionId": "debug-session",
-                        "runId": "run1",
-                        "hypothesisId": "B",
-                        "location": "dashboard.py:633",
-                        "message": "Error checking widget existence",
-                        "data": {"error": str(e)},
-                        "timestamp": int(time.time() * 1000)
-                    }) + "\n")
-            except: pass
-        # #endregion
-        
         # Use defensive query instead of query_one
         stats_label = self._safe_query_one("#stats_label", Label)
         if not stats_label:
-            # #region agent log
-            try:
-                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                    f.write(json.dumps({
-                        "sessionId": "debug-session",
-                        "runId": "run1",
-                        "hypothesisId": "C",
-                        "location": "dashboard.py:633",
-                        "message": "stats_label not found, returning early",
-                        "data": {},
-                        "timestamp": int(time.time() * 1000)
-                    }) + "\n")
-            except: pass
-            # #endregion
             return
         throughput_widget = self._safe_query_one("#stat_throughput", Static)
         if self.operation_mode == OperationMode.BACKUP:
@@ -856,31 +790,11 @@ class MigrationDashboard(App):
             # Table not found yet, skip update
             return
         
-        # Check if app is mounted
-        if not hasattr(self, '_mounted') or not self._mounted:
-            return
+        # Removed _mounted check - the try/except above already handles widget availability
+        # If table.query_one succeeds, the widget is available and we can proceed
         
         # Build rows from folder progress tracking
         rows_to_add = []
-        
-        # #region agent log
-        try:
-            with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
-                f.write(json.dumps({
-                    "location": "dashboard.py:728",
-                    "message": "Updating domain table",
-                    "data": {
-                        "folder_progress_count": len(self.folder_progress),
-                        "folder_keys": list(self.folder_progress.keys())[:10]
-                    },
-                    "timestamp": time.time(),
-                    "sessionId": "debug-session",
-                    "runId": "current",
-                    "hypothesisId": "C"
-                }) + "\n")
-        except Exception:
-            pass
-        # #endregion agent log
         
         # If no folder progress yet, show batches as fallback
         if not self.folder_progress:
@@ -896,7 +810,8 @@ class MigrationDashboard(App):
         for folder_key, folder_data in sorted(self.folder_progress.items()):
             folder_name = folder_data.get("folder", folder_key.split(":", 1)[-1] if ":" in folder_key else folder_key)
             account = folder_data.get("account", "-")
-            domain = folder_data.get("domain", "-")
+            source_domain = folder_data.get("source_domain", folder_data.get("domain", "-"))
+            dest_domain = folder_data.get("dest_domain", "-")
             fetched = folder_data.get("fetched", 0)
             total = folder_data.get("total", 0)
             migrated = folder_data.get("migrated", 0)
@@ -930,18 +845,29 @@ class MigrationDashboard(App):
             else:
                 status_str = f"[dim]{status_icon} {status}[/dim]"
             
-            # Truncate long folder names for display
+            # Truncate long folder/account names for display
             folder_display = folder_name
-            if len(folder_display) > 30:
-                folder_display = folder_display[:27] + "..."
+            if len(folder_display) > 25:
+                folder_display = folder_display[:22] + "..."
             
-            # If multiple accounts, show account in folder display for clarity
-            if account and account != "-":
-                folder_display = f"{folder_display} ({account})"
+            account_display = account
+            if len(account_display) > 30:
+                account_display = account_display[:27] + "..."
+            
+            # Truncate domain names if needed
+            source_domain_display = source_domain
+            if len(source_domain_display) > 20:
+                source_domain_display = source_domain_display[:17] + "..."
+            
+            dest_domain_display = dest_domain
+            if len(dest_domain_display) > 20:
+                dest_domain_display = dest_domain_display[:17] + "..."
             
             rows_to_add.append((
+                f"[bold]{account_display}[/bold]",
+                f"[cyan]{source_domain_display}[/cyan]",
+                f"[yellow]{dest_domain_display}[/yellow]",
                 f"[bold]{folder_display}[/bold]",
-                f"[cyan]{domain}[/cyan]",
                 fetched_str,
                 migrated_str,
                 f"{total:,}",
@@ -1120,6 +1046,10 @@ class MigrationDashboard(App):
         # Initialize batches from processor
         if hasattr(self.batch_processor, "domain_batches"):
             self.batches = self.batch_processor.domain_batches.copy()
+            # Update account map from batches if accounts weren't set in __init__
+            if not self._account_map and self.batch_processor.accounts:
+                for acc in self.batch_processor.accounts:
+                    self._account_map[acc.source_username] = acc
         else:
             self.log_message("Batch processor has no domain batches", "error")
             self.is_migrating = False
@@ -1137,13 +1067,18 @@ class MigrationDashboard(App):
             domain: Optional[str] = None
         ):
             """Progress callback for migration."""
-            domain = None
+            # Preserve passed domain parameter - don't overwrite it!
+            # Only extract from message if domain was not provided
+            extracted_domain = None
             if "[" in message and "]" in message:
                 start = message.find("[")
                 end = message.find("]")
                 if start >= 0 and end > start:
-                    domain = message[start + 1 : end]
+                    extracted_domain = message[start + 1 : end]
                     message = message[end + 1 :].strip()
+            
+            # Use explicitly passed domain first, then extracted from message
+            domain_to_use = domain if domain is not None else extracted_domain
             
             # Use explicitly passed account/domain, or extract from message
             if account:
@@ -1156,8 +1091,8 @@ class MigrationDashboard(App):
                     if account_part:
                         self.current_account = account_part
             
-            if domain:
-                self.current_domain = domain
+            if domain_to_use:
+                self.current_domain = domain_to_use
             elif "processing" in message.lower() and "in" in message.lower():
                 parts = message.split(" in ")
                 if len(parts) >= 2:
@@ -1231,51 +1166,71 @@ class MigrationDashboard(App):
                 
                 # Use explicitly passed account/domain if available
                 account_for_key = account if account else self.current_account
-                domain_for_key = domain if domain else folder_domain
+                # Use domain_to_use (which preserves passed domain parameter) or fallback to folder_domain
+                domain_for_key = domain_to_use if domain_to_use else (domain if domain else folder_domain)
                 
-                # Create unique key for folder tracking: account:folder or domain:folder
+                # Find account config to get source/dest domains and unique identifier
+                account_config = None
+                source_domain = domain_for_key or "-"
+                dest_domain = "-"
+                account_display = account_for_key or "-"
+                
+                # Try to find account config by name or source_username
+                if account_for_key:
+                    # First try to find by account name
+                    matching_accounts = [acc for acc in self.accounts if acc.name == account_for_key]
+                    if matching_accounts:
+                        # If multiple accounts with same name, MUST match by domain to avoid collisions
+                        if len(matching_accounts) > 1:
+                            if domain_for_key:
+                                for acc in matching_accounts:
+                                    try:
+                                        acc_source_domain = extract_domain_from_username(acc.source_username)
+                                        if acc_source_domain == domain_for_key:
+                                            account_config = acc
+                                            break
+                                    except:
+                                        pass
+                            # If domain matching failed, log warning but still use first match
+                            if not account_config:
+                                account_config = matching_accounts[0]
+                        else:
+                            account_config = matching_accounts[0]
+                
+                # If we found account config, extract domains
+                if account_config:
+                    try:
+                        source_domain = extract_domain_from_username(account_config.source_username)
+                    except:
+                        source_domain = domain_for_key or "-"
+                    try:
+                        dest_domain = extract_domain_from_username(account_config.dest_username)
+                    except:
+                        dest_domain = "-"
+                    # Use source_username as unique identifier (handles duplicate account names)
+                    account_key = account_config.source_username
+                    account_display = f"{account_config.name} ({account_config.source_username})"
+                else:
+                    # Fallback: use account name or domain
+                    account_key = account_for_key or domain_for_key or "unknown"
+                
+                # Create unique key for folder tracking: source_username:folder
                 # This ensures folders with same name from different accounts don't overwrite each other
-                account_key = account_for_key or domain_for_key or "unknown"
                 folder_key = f"{account_key}:{folder}"
-                
-                # #region agent log
-                try:
-                    import json
-                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
-                        f.write(json.dumps({
-                            "location": "dashboard.py:1043",
-                            "message": "Tracking folder with unique key",
-                            "data": {
-                                "folder": folder,
-                                "folder_key": folder_key,
-                                "account": account_for_key,
-                                "domain": domain_for_key,
-                                "current_account": self.current_account,
-                                "total_folders_tracked": len(self.folder_progress),
-                                "folder_keys": list(self.folder_progress.keys())[:5]
-                            },
-                            "timestamp": time.time(),
-                            "sessionId": "debug-session",
-                            "runId": "current",
-                            "hypothesisId": "B"
-                        }) + "\n")
-                except Exception:
-                    pass
-                # #endregion agent log
                 
                 # Initialize or update folder progress tracking
                 if folder_key not in self.folder_progress:
                     self.folder_progress[folder_key] = {
                         "folder": folder,  # Store original folder name for display
-                        "account": account_for_key or "-",
-                        "domain": domain_for_key or "-",
+                        "account": account_display,
+                        "source_domain": source_domain,
+                        "dest_domain": dest_domain,
                         "fetched": 0,
                         "total": total if total > 0 else 0,
                         "migrated": 0,
                         "failed": 0,
                         "status": "pending",
                     }
-                
                 # Update folder progress based on phase
                 folder_data = self.folder_progress[folder_key]
                 
@@ -1324,27 +1279,6 @@ class MigrationDashboard(App):
             
             # Update statistics display (this shows progress in the stats panel)
             # Note: _update_display() also calls _update_statistics(), but calling it here ensures immediate update
-            # #region agent log
-            try:
-                import json
-                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
-                    f.write(json.dumps({
-                        "sessionId": "debug-session",
-                        "runId": "run1",
-                        "hypothesisId": "D",
-                        "location": "dashboard.py:1239",
-                        "message": "progress_callback calling _update_statistics",
-                        "data": {
-                            "current": current,
-                            "total": total,
-                            "message": message[:50],
-                            "is_mounted": hasattr(self, '_mounted') and self._mounted,
-                            "has_screen": hasattr(self, 'screen') and self.screen is not None
-                        },
-                        "timestamp": int(time.time() * 1000)
-                    }) + "\n")
-            except: pass
-            # #endregion
             self._update_statistics()
             
             # Update domain/account views to show progress
