@@ -6,6 +6,7 @@ click>=8.1.7
 # Email libraries
 imaplib2>=3.6
 email-validator>=2.1.0
+imap-tools==1.11.0
 
 # Configuration
 pyyaml>=6.0.1

@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Dict, List, Optional
 
+from imap_tools import MailBox
+
 from shadows_mail_tools.config_schema import AccountConfig
-from shadows_mail_tools.email_client import EmailClient
+from shadows_mail_tools.imap_utils import create_mailbox
 from shadows_mail_tools.migration import EmailMigration
 from shadows_mail_tools.notification_service import NotificationService
 from shadows_mail_tools.state_manager import StateManager
@@ -138,43 +140,38 @@ class DomainBatchProcessor:
         logger.info(f"Processing account: {account.name} ({account.source_username})")
 
         try:
-            # Create email clients with retry configuration
-            # Note: Retry config should come from config, using defaults for now
-            source_client = EmailClient(
+            # Create MailBox instances using imap-tools
+            source_mailbox = create_mailbox(
                 account.source_host,
                 account.source_port,
                 account.source_use_ssl,
-                max_retries=3,
-                retry_delay=1.0,
-                backoff_multiplier=2.0,
-                notification_service=self.notification_service,
             )
-            dest_client = EmailClient(
+            dest_mailbox = create_mailbox(
                 account.dest_host,
                 account.dest_port,
                 account.dest_use_ssl,
-                max_retries=3,
-                retry_delay=1.0,
-                backoff_multiplier=2.0,
-                notification_service=self.notification_service,
             )
 
-            # Connect to source
-            if not source_client.connect(account.source_username, account.source_password):
-                error_msg = f"Failed to connect to source server for {account.name}"
+            # Connect and login to source
+            try:
+                source_mailbox.login(account.source_username, account.source_password)
+            except Exception as e:
+                error_msg = f"Failed to connect to source server for {account.name}: {e}"
                 logger.error(error_msg)
                 return AccountResult(account_name=account.name, success=False, error=error_msg)
 
-            # Connect to destination
-            if not dest_client.connect(account.dest_username, account.dest_password):
-                error_msg = f"Failed to connect to destination server for {account.name}"
+            # Connect and login to destination
+            try:
+                dest_mailbox.login(account.dest_username, account.dest_password)
+            except Exception as e:
+                error_msg = f"Failed to connect to destination server for {account.name}: {e}"
                 logger.error(error_msg)
-                source_client.disconnect()
+                source_mailbox.logout()
                 return AccountResult(account_name=account.name, success=False, error=error_msg)
 
             try:
                 # Create migration instance
-                migration = EmailMigration(source_client, dest_client)
+                migration = EmailMigration(source_mailbox, dest_mailbox)
 
                 # Migrate all folders
                 result = migration.migrate_all_folders()
@@ -188,8 +185,14 @@ class DomainBatchProcessor:
 
             finally:
                 # Cleanup connections
-                source_client.disconnect()
-                dest_client.disconnect()
+                try:
+                    source_mailbox.logout()
+                except Exception:
+                    pass
+                try:
+                    dest_mailbox.logout()
+                except Exception:
+                    pass
 
         except Exception as e:
             error_msg = f"Error processing account {account.name}: {e}"
@@ -252,6 +255,18 @@ class DomainBatchProcessor:
                     f"Account {account.name} completed: "
                     f"{result.migrated_count} migrated, {result.failed_count} failed"
                 )
+                # Send notification for successful account migration
+                if self.notification_service:
+                    try:
+                        total_messages = result.migrated_count + result.failed_count
+                        self.notification_service.send_account_complete(
+                            account_name=account.name,
+                            migrated=result.migrated_count,
+                            failed=result.failed_count,
+                            total=total_messages if total_messages > 0 else result.migrated_count,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to send account completion notification: {e}")
             else:
                 batch.accounts_failed += 1
                 error_msg = f"Account {account.name} failed: {result.error}"
@@ -329,6 +344,18 @@ class DomainBatchProcessor:
             f"Starting batch processing: {len(self.domain_batches)} batches, "
             f"concurrency={self.concurrency}"
         )
+
+        # Send migration started notification
+        total_accounts = sum(b.total_accounts for b in self.domain_batches.values())
+        if self.notification_service:
+            try:
+                self.notification_service.send_migration_started(
+                    total_accounts=total_accounts,
+                    total_batches=len(self.domain_batches),
+                    migration_id=migration_id,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to send migration started notification: {e}")
 
         # Process batches in parallel using ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:

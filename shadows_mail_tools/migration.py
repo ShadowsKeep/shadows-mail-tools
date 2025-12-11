@@ -1,8 +1,9 @@
 """Email migration logic."""
 import logging
+import time
 from typing import Callable, Dict, List, Optional, Union
 
-from shadows_mail_tools.email_client import EmailClient
+from imap_tools import MailBox
 from shadows_mail_tools.folder_mapping import FolderMapping
 
 logger = logging.getLogger(__name__)
@@ -13,20 +14,22 @@ class EmailMigration:
 
     def __init__(
         self,
-        source_client: EmailClient,
-        dest_client: EmailClient,
-        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        source_mailbox: MailBox,
+        dest_mailbox: MailBox,
+        progress_callback: Optional[Callable] = None,
     ):
         """Initialize email migration.
 
         Args:
-            source_client: Source email client
-            dest_client: Destination email client
-            progress_callback: Optional callback for progress updates
-                              (current, total, status_message)
+            source_mailbox: Source MailBox instance (already logged in)
+            dest_mailbox: Destination MailBox instance (already logged in)
+            progress_callback: Optional callback for progress updates.
+                              Signature: (current: int, total: int, message: str, 
+                                         migrated_count: int, failed_count: int, folder: str)
+                              All args after message are optional keyword arguments.
         """
-        self.source_client = source_client
-        self.dest_client = dest_client
+        self.source_mailbox = source_mailbox
+        self.dest_mailbox = dest_mailbox
         self.progress_callback = progress_callback
         self.migrated_count = 0
         self.failed_count = 0
@@ -52,10 +55,24 @@ class EmailMigration:
         if self.progress_callback:
             self.progress_callback(0, 0, f"Starting migration from {source_folder}")
 
-        # Get message count
-        total_messages = self.source_client.get_message_count(source_folder)
+        # Set source folder and get message count
+        if self.progress_callback:
+            self.progress_callback(0, 0, f"Connecting to folder {source_folder}...")
+        
+        self.source_mailbox.folder.set(source_folder)
+        
+        if self.progress_callback:
+            self.progress_callback(0, 0, f"Counting messages in {source_folder}...")
+        
+        uids = self.source_mailbox.uids()
+        total_messages = len(uids)
+        
+        if self.progress_callback:
+            self.progress_callback(0, total_messages, f"Found {total_messages} messages in {source_folder}")
+        
         if limit:
             total_messages = min(total_messages, limit)
+            uids = uids[:limit]
 
         if total_messages == 0:
             if self.progress_callback:
@@ -67,12 +84,64 @@ class EmailMigration:
                 "errors": [],
             }
 
-        # Fetch messages
+        # Fetch messages using imap-tools with progress updates
         if self.progress_callback:
             self.progress_callback(0, total_messages, f"Fetching messages from {source_folder}")
 
-        messages = self.source_client.fetch_messages(source_folder, limit=limit)
-
+        # Fetch messages with progress updates
+        messages = []
+        fetch_log_interval = 10  # Update dashboard every 10 messages during fetch
+        fetch_heartbeat_interval = 15.0  # Show heartbeat every 15 seconds if no progress
+        fetch_count = 0
+        last_fetch_log_time = time.time()
+        last_fetch_log_count = 0
+        
+        try:
+            # Iterate through fetch generator to show progress
+            for msg in self.source_mailbox.fetch():
+                messages.append(msg)
+                fetch_count += 1
+                current_time = time.time()
+                
+                # Update dashboard progress every N messages OR if too much time has passed (heartbeat)
+                time_since_last_log = current_time - last_fetch_log_time
+                should_update = (
+                    fetch_count % fetch_log_interval == 0 or 
+                    fetch_count == 1 or 
+                    fetch_count == total_messages or
+                    time_since_last_log >= fetch_heartbeat_interval
+                )
+                
+                if should_update and self.progress_callback:
+                    fetch_progress_pct = (fetch_count / total_messages * 100) if total_messages > 0 else 0
+                    
+                    if time_since_last_log >= fetch_heartbeat_interval and fetch_count == last_fetch_log_count:
+                        # Heartbeat - still working but no new messages
+                        message = f"Fetching {source_folder}: Still working... ({fetch_count}/{total_messages} fetched, {fetch_progress_pct:.1f}%)"
+                    else:
+                        message = f"Fetching messages from {source_folder}: {fetch_count}/{total_messages} ({fetch_progress_pct:.1f}%)"
+                    
+                    try:
+                        self.progress_callback(
+                            fetch_count,
+                            total_messages,
+                            message,
+                            folder=source_folder
+                        )
+                    except TypeError:
+                        # Fallback to old signature
+                        self.progress_callback(
+                            fetch_count,
+                            total_messages,
+                            f"Fetching message {fetch_count}/{total_messages} from {source_folder}"
+                        )
+                    
+                    last_fetch_log_time = current_time
+                    last_fetch_log_count = fetch_count
+        except Exception as fetch_error:
+            logger.error(f"Error during message fetch: {fetch_error}")
+            # Continue with whatever we've fetched so far
+        
         if not messages:
             if self.progress_callback:
                 self.progress_callback(0, total_messages, "No messages to migrate")
@@ -83,46 +152,143 @@ class EmailMigration:
                 "errors": [],
             }
 
-        # Check if rate limited before starting migration
-        if self.source_client.is_rate_limited or self.dest_client.is_rate_limited:
-            error_msg = "Rate limit detected, migration paused"
-            self.errors.append(error_msg)
-            logger.error(error_msg)
-            return {
-                "total": total_messages,
-                "migrated": 0,
-                "failed": 0,
-                "errors": self.errors,
-            }
+        # Ensure destination folder exists
+        try:
+            dest_folders = [f.name for f in self.dest_mailbox.folder.list()]
+            if dest_folder not in dest_folders:
+                logger.info(f"Creating destination folder: {dest_folder}")
+                status, response = self.dest_mailbox.client.create(dest_folder)
+                if status != "OK":
+                    logger.warning(f"Failed to create folder {dest_folder}: {response}")
+                    # Continue anyway - might work if folder was created by another process
+                else:
+                    logger.debug(f"Successfully created folder: {dest_folder}")
+        except Exception as e:
+            logger.warning(f"Error checking/creating folder {dest_folder}: {e}")
+            # Continue anyway - folder might already exist
 
         # Migrate each message
-        for idx, (msg_id, msg_data) in enumerate(messages, 1):
-            if self.progress_callback:
-                self.progress_callback(
-                    idx, total_messages, f"Migrating message {idx}/{total_messages}"
+        log_interval = 10  # Update dashboard every 10 messages
+        heartbeat_interval = 15.0  # Show heartbeat every 15 seconds if no progress
+        last_log_time = time.time()
+        last_log_count = 0
+        
+        for idx, msg in enumerate(messages, 1):
+            # Progress callback is called at log intervals now, not for every message
+
+            try:
+                # Get full message data including attachments
+                message_data = msg.obj.as_bytes()
+                
+                # Set destination folder (should already exist from pre-check, but try anyway)
+                try:
+                    self.dest_mailbox.folder.set(dest_folder)
+                except Exception as folder_error:
+                    # Folder might not exist, try to create it
+                    if "doesn't exist" in str(folder_error) or "NO" in str(folder_error):
+                        logger.info(f"Folder {dest_folder} doesn't exist, creating it...")
+                        status, response = self.dest_mailbox.client.create(dest_folder)
+                        if status == "OK" or "ALREADYEXISTS" in str(response):
+                            # Folder created or already exists - both are fine
+                            if status == "OK":
+                                logger.info(f"Successfully created folder: {dest_folder}")
+                            # Try to set folder again after creation
+                            try:
+                                self.dest_mailbox.folder.set(dest_folder)
+                            except Exception:
+                                # If it still fails after creation, log and continue
+                                logger.warning(f"Could not set folder {dest_folder} even after creation attempt")
+                                raise
+                        else:
+                            raise Exception(f"Failed to create folder {dest_folder}: {response}")
+                    else:
+                        raise
+                
+                # Filter out system flags that can't be set (like \RECENT)
+                # Only settable flags are: \Seen, \Answered, \Flagged, \Deleted, \Draft
+                settable_flags = {"\\Seen", "\\Answered", "\\Flagged", "\\Deleted", "\\Draft"}
+                # Convert msg.flags to set if it's not already, then filter
+                flags_set = set(msg.flags) if msg.flags else set()
+                filtered_flags = {flag for flag in flags_set if flag in settable_flags}
+                
+                # Append message to destination
+                self.dest_mailbox.append(
+                    message_data, 
+                    folder=dest_folder, 
+                    flag_set=filtered_flags if filtered_flags else None
                 )
-
-            # Check for rate limit during migration
-            if self.dest_client.is_rate_limited:
-                error_msg = f"Rate limit detected during migration, stopping at message {idx}"
-                self.errors.append(error_msg)
-                logger.error(error_msg)
-                break
-
-            if self.dest_client.upload_message(dest_folder, msg_data):
+                
                 self.migrated_count += 1
-            else:
+            except Exception as e:
                 self.failed_count += 1
-                error_msg = f"Failed to migrate message {msg_id}"
+                error_msg = f"Failed to migrate message {msg.uid}: {e}"
                 self.errors.append(error_msg)
                 logger.error(error_msg)
+            
+            # Update dashboard progress every N messages, at start, at completion, or if too much time passed (heartbeat)
+            current_time = time.time()
+            time_since_last_log = current_time - last_log_time
+            should_update = (
+                idx % log_interval == 0 or 
+                idx == 1 or 
+                idx == total_messages or
+                time_since_last_log >= heartbeat_interval
+            )
+            
+            if should_update and self.progress_callback:
+                progress_pct = (idx / total_messages * 100) if total_messages > 0 else 0
+                
+                # Check if this is a heartbeat (time-based) vs actual progress
+                if time_since_last_log >= heartbeat_interval and idx == last_log_count:
+                    # Heartbeat - still working but on same message (large email being processed)
+                    message = (
+                        f"Migration {dest_folder}: Still processing... ({idx}/{total_messages} processed, "
+                        f"{progress_pct:.1f}%, {self.migrated_count} migrated, {self.failed_count} failed)"
+                    )
+                else:
+                    message = (
+                        f"Migration progress for {dest_folder}: {idx}/{total_messages} messages "
+                        f"processed ({progress_pct:.1f}%) - {self.migrated_count} migrated, {self.failed_count} failed"
+                    )
+                
+                # Update progress callback with detailed info
+                try:
+                    # Try calling with kwargs if callback supports it
+                    self.progress_callback(
+                        idx, total_messages, 
+                        message,
+                        migrated_count=self.migrated_count,
+                        failed_count=self.failed_count,
+                        folder=dest_folder
+                    )
+                except TypeError:
+                    # Fallback to old signature if callback doesn't accept kwargs
+                    self.progress_callback(
+                        idx, total_messages, 
+                        f"Migrating message {idx}/{total_messages} in {dest_folder}"
+                    )
+                
+                last_log_time = current_time
+                last_log_count = idx
 
         if self.progress_callback:
-            self.progress_callback(
-                total_messages,
-                total_messages,
-                f"Migration complete: {self.migrated_count} migrated, {self.failed_count} failed",
-            )
+            try:
+                # Try calling with kwargs if callback supports it
+                self.progress_callback(
+                    total_messages,
+                    total_messages,
+                    f"Migration complete for {dest_folder}: {self.migrated_count} migrated, {self.failed_count} failed",
+                    migrated_count=self.migrated_count,
+                    failed_count=self.failed_count,
+                    folder=dest_folder
+                )
+            except TypeError:
+                # Fallback to old signature if callback doesn't accept kwargs
+                self.progress_callback(
+                    total_messages,
+                    total_messages,
+                    f"Migration complete: {self.migrated_count} migrated, {self.failed_count} failed",
+                )
 
         return {
             "total": total_messages,
@@ -143,7 +309,17 @@ class EmailMigration:
         Returns:
             Dictionary with overall migration statistics
         """
-        source_folders = self.source_client.list_folders()
+        # List all folders from source
+        if self.progress_callback:
+            self.progress_callback(0, 0, "Listing folders from source mailbox...")
+        
+        source_folders = [f.name for f in self.source_mailbox.folder.list()]
+        
+        if self.progress_callback:
+            folder_list = ', '.join(source_folders[:5])
+            if len(source_folders) > 5:
+                folder_list += f" and {len(source_folders) - 5} more"
+            self.progress_callback(0, len(source_folders), f"Found {len(source_folders)} folders to migrate: {folder_list}")
         if not source_folders:
             return {
                 "folders": 0,
@@ -157,7 +333,13 @@ class EmailMigration:
         total_failed = 0
         all_errors = []
 
-        for source_folder in source_folders:
+        for folder_idx, source_folder in enumerate(source_folders, 1):
+            if self.progress_callback:
+                self.progress_callback(
+                    folder_idx - 1,
+                    len(source_folders),
+                    f"Processing folder {folder_idx}/{len(source_folders)}: {source_folder}"
+                )
             # Handle FolderMapping instance or dict
             if isinstance(folder_mapping, FolderMapping):
                 dest_folder = folder_mapping.map_folder(source_folder)

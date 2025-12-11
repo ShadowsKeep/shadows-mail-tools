@@ -10,7 +10,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from shadows_mail_tools.email_client import EmailClient
+from imap_tools import MailBox, MailMessage
 from shadows_mail_tools.platform_utils import PlatformUtils
 
 logger = logging.getLogger(__name__)
@@ -251,106 +251,56 @@ class MaildirBackup:
             logger.warning(f"Failed to add metadata headers: {e}, using original message")
             return message_data
 
-    def _fetch_message_with_flags(self, client: EmailClient, folder: str, msg_id: str) -> Tuple[bytes, List[str], Optional[str]]:
+    def _get_message_data_with_attachments(self, msg: MailMessage) -> bytes:
         """
-        Fetch message with flags and internal date.
+        Get full message data including attachments from MailMessage.
+        
+        The MailMessage.obj is an EmailMessage that contains the full message
+        including all attachments. Serializing it to bytes preserves everything.
+        
+        IMPORTANT: In Maildir format, attachments are embedded within the email message
+        file itself as part of the MIME structure. They are NOT stored as separate files.
+        Each message file in the Maildir (in cur/ or new/ directories) contains the
+        complete email including all attachments encoded in the MIME structure.
+        
+        To access attachments:
+        1. Parse the message file using email.message_from_bytes()
+        2. Walk through the message parts to find parts with Content-Disposition: attachment
+        3. Extract the payload from those parts
 
         Args:
-            client: Email client
-            folder: Folder name
-            msg_id: Message ID
+            msg: MailMessage from imap-tools
 
         Returns:
-            Tuple of (message_data, flags, internal_date)
+            Full message data as bytes including attachments (complete MIME message)
         """
-        if not client.authenticated or not client.connection:
-            return (b"", [], None)
-
         try:
-            # Fetch message body
-            status, data = client.connection.fetch(msg_id, "(RFC822)")
-            if status != "OK" or not data:
-                return (b"", [], None)
-
-            message_data = b""
-            if isinstance(data[0], tuple) and len(data[0]) > 1:
-                message_data = data[0][1] if isinstance(data[0][1], bytes) else b""
-
-            # Fetch flags
-            flags = []
-            try:
-                status, flag_data = client.connection.fetch(msg_id, "(FLAGS)")
-                if status == "OK" and flag_data:
-                    # Parse flags from response
-                    flag_str = flag_data[0].decode() if isinstance(flag_data[0], bytes) else str(flag_data[0])
-                    # Extract flags (format: "1 (FLAGS (\\Seen \\Flagged))")
-                    if "FLAGS" in flag_str:
-                        flag_parts = flag_str.split("FLAGS")[1].strip()
-                        flag_parts = flag_parts.strip("()")
-                        flags = [f.strip() for f in flag_parts.split() if f.strip().startswith("\\")]
-            except Exception as e:
-                logger.warning(f"Failed to fetch flags for message {msg_id}: {e}")
-
-            # Fetch internal date
-            internal_date = None
-            try:
-                status, date_data = client.connection.fetch(msg_id, "(INTERNALDATE)")
-                if status == "OK" and date_data:
-                    date_str = date_data[0].decode() if isinstance(date_data[0], bytes) else str(date_data[0])
-                    # Extract date (format: "1 (INTERNALDATE \"01-Jan-2024 12:00:00 +0000\")")
-                    if "INTERNALDATE" in date_str:
-                        date_parts = date_str.split("INTERNALDATE")[1].strip()
-                        date_parts = date_parts.strip('"').strip("()")
-                        internal_date = date_parts
-            except Exception as e:
-                logger.warning(f"Failed to fetch internal date for message {msg_id}: {e}")
-
-            return (message_data, flags, internal_date)
-
+            # msg.obj is the EmailMessage object which contains the full message
+            # including all attachments. Serializing it preserves everything.
+            # This includes all MIME parts (text, html, attachments) in the proper structure.
+            return msg.obj.as_bytes()
         except Exception as e:
-            logger.error(f"Error fetching message {msg_id}: {e}")
-            return (b"", [], None)
+            logger.error(f"Error serializing message: {e}")
+            return b""
 
     def export_to_maildir(
-        self, client: EmailClient, folder: str, progress_callback: Optional[Callable[[int, int, str], None]] = None
+        self, mailbox: MailBox, folder: str, progress_callback: Optional[Callable[[int, int, str], None]] = None
     ) -> Dict[str, int]:
         """
-        Export messages from IMAP folder to Maildir.
+        Export messages from IMAP folder to Maildir using imap-tools.
 
         Args:
-            client: Email client connected to IMAP server
+            mailbox: MailBox instance connected to IMAP server
             folder: Folder name to export
             progress_callback: Optional callback (current, total, message)
 
         Returns:
             Dictionary with export statistics
         """
-        if not client.authenticated:
-            logger.error("Client not authenticated")
-            return {"exported": 0, "skipped": 0, "failed": 0}
-
         try:
-            # Validate folder name before attempting to select
+            # Validate folder name
             if not folder or folder == "." or len(folder.strip()) == 0:
                 logger.warning(f"Skipping invalid folder name: {repr(folder)}")
-                return {"exported": 0, "skipped": 0, "failed": 0}
-            
-            # Select folder
-            status, response = client.connection.select(folder, readonly=True)
-            if status != "OK":
-                error_msg = response[0].decode('utf-8', errors='replace') if isinstance(response, tuple) and len(response) > 0 and isinstance(response[0], bytes) else str(response)
-                logger.error(f"Failed to select folder '{folder}': {error_msg}")
-                return {"exported": 0, "skipped": 0, "failed": 0}
-
-            # Get message count
-            status, data = client.connection.search(None, "ALL")
-            if status != "OK":
-                return {"exported": 0, "skipped": 0, "failed": 0}
-
-            message_ids = data[0].split()
-            total_messages = len(message_ids)
-
-            if total_messages == 0:
                 return {"exported": 0, "skipped": 0, "failed": 0}
 
             # Create Maildir structure
@@ -366,20 +316,44 @@ class MaildirBackup:
             skipped = 0
             failed = 0
 
+            # Set folder and get messages using imap-tools
+            mailbox.folder.set(folder)
+            
+            # Fetch all messages - this includes full message with attachments
+            messages = list(mailbox.fetch())
+            total_messages = len(messages)
+
+            if total_messages == 0:
+                return {"exported": 0, "skipped": 0, "failed": 0}
+
             # Export each message
-            for idx, msg_id in enumerate(message_ids, 1):
+            for idx, msg in enumerate(messages, 1):
                 if progress_callback:
                     progress_callback(idx, total_messages, f"Exporting message {idx}/{total_messages}")
 
                 try:
-                    # Fetch message with flags
-                    message_data, flags, internal_date = self._fetch_message_with_flags(
-                        client, folder, msg_id
-                    )
-
+                    # Get full message data including attachments
+                    # msg.obj.as_bytes() returns the complete email message with all attachments
+                    message_data = self._get_message_data_with_attachments(msg)
+                    
                     if not message_data:
                         failed += 1
+                        logger.warning(f"Failed to get message data for message {idx}")
                         continue
+                    
+                    # Verify attachments are included (log for debugging)
+                    if hasattr(msg, 'attachments') and msg.attachments:
+                        logger.debug(f"Message {idx} (UID: {msg.uid}) contains {len(msg.attachments)} attachment(s)")
+                        for att in msg.attachments:
+                            logger.debug(f"  - Attachment: {att.filename} ({len(att.payload)} bytes)")
+
+                    # Get flags from MailMessage
+                    flags = list(msg.flags) if msg.flags else []
+                    
+                    # Get internal date
+                    internal_date = None
+                    if msg.date:
+                        internal_date = msg.date.strftime("%d-%b-%Y %H:%M:%S %z") if hasattr(msg.date, 'strftime') else str(msg.date)
 
                     # Add metadata headers
                     message_data = self._add_metadata_headers(message_data, flags, internal_date)
@@ -418,10 +392,10 @@ class MaildirBackup:
                         tmp_file.replace(new_file)
 
                         exported += 1
-                        logger.debug(f"Exported message {msg_id} to {new_file}")
+                        logger.debug(f"Exported message {idx} (UID: {msg.uid}) to {new_file}")
 
                     except Exception as e:
-                        logger.error(f"Failed to write message {msg_id}: {e}")
+                        logger.error(f"Failed to write message {idx}: {e}")
                         failed += 1
                         # Clean up tmp file
                         if tmp_file.exists():
@@ -431,7 +405,7 @@ class MaildirBackup:
                                 pass
 
                 except Exception as e:
-                    logger.error(f"Error exporting message {msg_id}: {e}")
+                    logger.error(f"Error exporting message {idx}: {e}")
                     failed += 1
 
             logger.info(
@@ -441,54 +415,60 @@ class MaildirBackup:
             return {"exported": exported, "skipped": skipped, "failed": failed}
 
         except Exception as e:
-            logger.error(f"Error exporting folder {folder}: {e}")
+            logger.error(f"Error exporting folder {folder}: {e}", exc_info=True)
             return {"exported": 0, "skipped": 0, "failed": 0}
 
     def export_all_folders(
-        self, client: EmailClient, progress_callback: Optional[Callable[[str, int, int], None]] = None
+        self, mailbox: MailBox, progress_callback: Optional[Callable[[str, int, int], None]] = None
     ) -> Dict[str, Dict[str, int]]:
         """
-        Export all folders from IMAP to Maildir.
+        Export all folders from IMAP to Maildir using imap-tools.
 
         Args:
-            client: Email client connected to IMAP server
+            mailbox: MailBox instance connected to IMAP server
             progress_callback: Optional callback (folder, current, total)
 
         Returns:
             Dictionary mapping folder to export statistics
         """
-        folders = client.list_folders()
         results = {}
 
-        if not folders:
-            logger.warning("No folders found to export")
-            return results
+        try:
+            # List all folders using imap-tools
+            folders = [f.name for f in mailbox.folder.list()]
+            
+            if not folders:
+                logger.warning("No folders found to export")
+                return results
 
-        logger.info(f"Found {len(folders)} folder(s) to export")
-        
-        for folder_idx, folder in enumerate(folders, 1):
-            try:
-                if progress_callback:
-                    progress_callback(folder, folder_idx - 1, len(folders))
+            logger.info(f"Found {len(folders)} folder(s) to export")
+            
+            for folder_idx, folder in enumerate(folders, 1):
+                try:
+                    if progress_callback:
+                        progress_callback(folder, folder_idx - 1, len(folders))
 
-                # Create a wrapper callback that adapts the signature
-                # export_to_maildir expects: (current: int, total: int, message: str)
-                # export_all_folders provides: (folder: str, current: int, total: int)
-                # We need to wrap it so export_to_maildir's callback signature matches
-                folder_callback = None
-                if progress_callback:
-                    # Capture folder name in closure
-                    folder_name = folder
-                    def folder_progress_wrapper(current: int, total: int, message: str):
-                        """Wrapper that adapts callback signature from export_to_maildir to export_all_folders."""
-                        # Call the outer callback with folder name and current/total from message progress
-                        progress_callback(folder_name, current, total)
-                    folder_callback = folder_progress_wrapper
-                result = self.export_to_maildir(client, folder, folder_callback)
-                results[folder] = result
-            except Exception as e:
-                logger.error(f"Error exporting folder '{folder}': {e}", exc_info=True)
-                results[folder] = {"exported": 0, "skipped": 0, "failed": 0}
+                    # Create a wrapper callback that adapts the signature
+                    # export_to_maildir expects: (current: int, total: int, message: str)
+                    # export_all_folders provides: (folder: str, current: int, total: int)
+                    # We need to wrap it so export_to_maildir's callback signature matches
+                    folder_callback = None
+                    if progress_callback:
+                        # Capture folder name in closure
+                        folder_name = folder
+                        def folder_progress_wrapper(current: int, total: int, message: str):
+                            """Wrapper that adapts callback signature from export_to_maildir to export_all_folders."""
+                            # Call the outer callback with folder name and current/total from message progress
+                            progress_callback(folder_name, current, total)
+                        folder_callback = folder_progress_wrapper
+                    result = self.export_to_maildir(mailbox, folder, folder_callback)
+                    results[folder] = result
+                except Exception as e:
+                    logger.error(f"Error exporting folder '{folder}': {e}", exc_info=True)
+                    results[folder] = {"exported": 0, "skipped": 0, "failed": 0}
+
+        except Exception as e:
+            logger.error(f"Error listing folders: {e}", exc_info=True)
 
         return results
 
@@ -562,48 +542,47 @@ class MaildirRestore:
 
         return (flags, internal_date)
 
-    def _restore_message_flags(self, client: EmailClient, folder: str, msg_id: str, flags: List[str]) -> bool:
+    def _restore_message_flags(self, mailbox: MailBox, folder: str, uid: str, flags: List[str]) -> bool:
         """
         Restore IMAP flags for a message.
 
         Args:
-            client: Email client
+            mailbox: MailBox instance
             folder: Folder name
-            msg_id: Message ID
+            uid: Message UID
             flags: List of IMAP flags
 
         Returns:
             True if successful
         """
-        if not flags or not client.authenticated or not client.connection:
+        if not flags:
             return True
 
         try:
-            # Convert flags to IMAP format
-            flag_str = " ".join(flags)
-            status, _ = client.connection.store(msg_id, "+FLAGS", f"({flag_str})")
-            return status == "OK"
+            mailbox.folder.set(folder)
+            # Convert flags list to set format expected by imap-tools
+            flags_set = set(flags)
+            # Use flag method to set flags
+            mailbox.flag([uid], flags_set, True)  # True = add flags
+            return True
         except Exception as e:
-            logger.warning(f"Failed to restore flags for message {msg_id}: {e}")
+            logger.warning(f"Failed to restore flags for message {uid}: {e}")
             return False
 
     def import_from_maildir(
-        self, client: EmailClient, folder: str, progress_callback: Optional[Callable[[int, int, str], None]] = None
+        self, mailbox: MailBox, folder: str, progress_callback: Optional[Callable[[int, int, str], None]] = None
     ) -> Dict[str, int]:
         """
-        Import messages from Maildir to IMAP folder.
+        Import messages from Maildir to IMAP folder using imap-tools.
 
         Args:
-            client: Email client connected to IMAP server
+            mailbox: MailBox instance connected to IMAP server
             folder: Folder name to import to
             progress_callback: Optional callback (current, total, message)
 
         Returns:
             Dictionary with import statistics
         """
-        if not client.authenticated:
-            logger.error("Client not authenticated")
-            return {"imported": 0, "failed": 0}
 
         # Find Maildir folder
         maildir_path = _folder_to_maildir_path(folder)
@@ -648,25 +627,14 @@ class MaildirRestore:
                     else:
                         imap_flags = _convert_maildir_flags_to_imap(maildir_flags)
 
-                    # Upload message to IMAP
-                    if client.upload_message(folder, message_data):
-                        # Get the message ID (last uploaded message)
-                        # Note: This is a simplification - in practice, you'd need to
-                        # track the message ID from the upload response
-                        # For now, we'll use a workaround: select folder and get last message
-                        try:
-                            status, _ = client.connection.select(folder, readonly=False)
-                            if status == "OK":
-                                status, data = client.connection.search(None, "ALL")
-                                if status == "OK" and data:
-                                    msg_ids = data[0].split()
-                                    if msg_ids:
-                                        last_msg_id = msg_ids[-1]
-                                        # Restore flags
-                                        self._restore_message_flags(client, folder, last_msg_id, imap_flags)
-                        except Exception as e:
-                            logger.warning(f"Failed to restore flags: {e}")
-
+                    # Upload message to IMAP using imap-tools
+                    try:
+                        mailbox.folder.set(folder)
+                        # Convert flags list to set format
+                        flags_set = set(imap_flags) if imap_flags else set()
+                        # Append message with flags
+                        mailbox.append(message_data, folder=folder, flag_set=flags_set)
+                        
                         imported += 1
                         logger.debug(f"Imported message from {msg_file}")
 
@@ -678,9 +646,9 @@ class MaildirRestore:
                             except Exception as e:
                                 logger.warning(f"Failed to move message to cur/: {e}")
 
-                    else:
+                    except Exception as upload_error:
                         failed += 1
-                        logger.error(f"Failed to upload message from {msg_file}")
+                        logger.error(f"Failed to upload message from {msg_file}: {upload_error}")
 
                 except Exception as e:
                     logger.error(f"Error importing message from {msg_file}: {e}")
@@ -690,13 +658,13 @@ class MaildirRestore:
         return {"imported": imported, "failed": failed}
 
     def import_all_folders(
-        self, client: EmailClient, progress_callback: Optional[Callable[[str, int, int], None]] = None
+        self, mailbox: MailBox, progress_callback: Optional[Callable[[str, int, int], None]] = None
     ) -> Dict[str, Dict[str, int]]:
         """
-        Import all folders from Maildir to IMAP.
+        Import all folders from Maildir to IMAP using imap-tools.
 
         Args:
-            client: Email client connected to IMAP server
+            mailbox: MailBox instance connected to IMAP server
             progress_callback: Optional callback (folder, current, total)
 
         Returns:
@@ -712,7 +680,7 @@ class MaildirRestore:
                     if progress_callback:
                         progress_callback(folder, 0, len(list(self.maildir_root.iterdir())))
 
-                    result = self.import_from_maildir(client, folder, progress_callback)
+                    result = self.import_from_maildir(mailbox, folder, progress_callback)
                     results[folder] = result
 
         return results

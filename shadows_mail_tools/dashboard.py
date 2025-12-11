@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from rich.console import Console
+from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Container, Horizontal, ScrollableContainer, Vertical
+from textual.containers import Container, Horizontal, Vertical
 from textual.widgets import (
     Button,
     DataTable,
@@ -20,12 +21,14 @@ from textual.widgets import (
     Label,
     ListItem,
     ListView,
-    Log,
     ProgressBar,
+    RichLog,
     Select,
     Static,
 )
 from textual.worker import Worker, get_current_worker
+
+from imap_tools import MailBox, MailBoxUnencrypted
 
 from shadows_mail_tools.config_schema import AccountConfig
 from shadows_mail_tools.domain_batch_processor import (
@@ -33,8 +36,8 @@ from shadows_mail_tools.domain_batch_processor import (
     BatchStatus,
     DomainBatch,
     DomainBatchProcessor,
+    extract_domain_from_username,
 )
-from shadows_mail_tools.email_client import EmailClient
 from shadows_mail_tools.maildir_operations import MaildirBackup, MaildirRestore
 from shadows_mail_tools.migration import EmailMigration
 from shadows_mail_tools.notification_service import NotificationService
@@ -45,7 +48,14 @@ from shadows_mail_tools.sync_operations import SyncOperation, SyncStrategy
 logger = logging.getLogger(__name__)
 
 # Configure console (rich Console handles encoding automatically)
-console = Console()
+# Use force_terminal=False to allow graceful degradation in non-terminal environments
+# Use legacy_windows=False for better Windows terminal support
+console = Console(
+    force_terminal=False,
+    legacy_windows=False,
+    width=None,  # Auto-detect width
+    height=None,  # Auto-detect height
+)
 
 # Ensure stdout/stderr use correct encoding
 encoding = PlatformUtils.get_terminal_encoding()
@@ -72,6 +82,8 @@ class MigrationDashboard(App):
     CSS = """
     Screen {
         background: $surface;
+        min-width: 40;
+        min-height: 20;
     }
 
     #header {
@@ -80,30 +92,61 @@ class MigrationDashboard(App):
         background: $primary 20%;
     }
 
+    #main_container {
+        height: 1fr;
+        width: 1fr;
+        overflow-y: auto;
+        overflow-x: auto;
+    }
+
     #stats_container {
-        height: 6;
+        height: auto;
+        max-height: 7;
+        min-height: 4;
         border: solid $accent;
-        margin: 1;
-        padding: 1;
+        padding: 0 1;
+    }
+    
+    #stats_container > Label {
+        height: 1;
+    }
+    
+    #stats_container > Vertical {
+        height: auto;
+        max-height: 6;
+    }
+    
+    #stats_container > Vertical > Horizontal {
+        height: auto;
+        min-height: 1;
+        max-height: 3;
     }
 
     #main_view {
         height: 1fr;
+        min-height: 6;
         border: solid $success;
-        margin: 1;
         padding: 1;
     }
 
     #log_container {
-        height: 10;
+        height: 1fr;
+        min-height: 6;
+        max-height: 40%;
         border: solid $warning;
-        margin: 1;
         padding: 1;
     }
 
+    #migration_log {
+        height: 1fr;
+        overflow-y: auto;
+        overflow-x: auto;
+    }
+
     Button {
-        width: 20;
-        margin: 1;
+        width: auto;
+        min-width: 10;
+        max-width: 1fr;
     }
 
     .status-label {
@@ -123,10 +166,14 @@ class MigrationDashboard(App):
 
     #domain_table {
         height: 1fr;
+        min-height: 5;
+        overflow-x: auto;
     }
 
     #account_list {
         height: 1fr;
+        min-height: 5;
+        overflow-y: auto;
     }
 
     .hidden {
@@ -135,30 +182,43 @@ class MigrationDashboard(App):
 
     #mode_selector_container {
         height: auto;
+        min-height: 4;
+        max-height: 6;
         border: solid $primary;
-        margin: 1;
-        padding: 1;
+        padding: 0 1;
         background: $primary 10%;
     }
 
     #config_container {
         height: auto;
+        min-height: 3;
         border: solid $accent;
-        margin: 1;
-        padding: 1;
+        padding: 0 1;
+        overflow-y: auto;
     }
 
     #config_form {
         height: auto;
         border: solid $accent;
-        margin: 1;
-        padding: 1;
+    }
+    
+    #config_form > * {
+        height: auto;
+    }
+    
+    #config_form Static {
+        height: auto;
+        min-height: 1;
+    }
+    
+    #config_form Label {
+        height: auto;
+        min-height: 1;
     }
 
     .operation-form {
         display: block;
         border: solid $accent;
-        margin: 1;
         padding: 1;
     }
 
@@ -168,11 +228,37 @@ class MigrationDashboard(App):
 
     Input {
         width: 1fr;
-        margin: 1;
+        min-width: 20;
     }
 
     #mode_selector {
         width: 1fr;
+        min-width: 15;
+    }
+
+    Static {
+        text-wrap: wrap;
+        overflow: hidden;
+    }
+
+    Label {
+        text-wrap: wrap;
+        overflow: hidden;
+    }
+
+    Horizontal {
+        width: 1fr;
+    }
+
+    Horizontal > Static {
+        width: auto;
+        min-width: 8;
+        max-width: 1fr;
+    }
+    
+    #stats_container Static {
+        height: auto;
+        min-height: 1;
     }
     """
 
@@ -212,11 +298,19 @@ class MigrationDashboard(App):
         self.total_messages = 0
         self.completed_messages = 0
         self.failed_messages = 0
+        self.fetched_messages = 0  # Track messages fetched from source (fetching phase)
+        self.current_phase = "idle"  # Track current phase: "idle", "fetching", "migrating"
         self.migration_worker: Optional[Worker] = None
         # Mode-specific configuration
         self.backup_path: Optional[Path] = None
         self.restore_path: Optional[Path] = None
         self.sync_strategy = SyncStrategy.INCREMENTAL
+        # Domain/account tracking for stats
+        self.total_domains = 0
+        self.total_accounts = 0
+        self.current_account: Optional[str] = None
+        self.current_domain: Optional[str] = None
+        self.current_folder: Optional[str] = None
 
     def compose(self) -> ComposeResult:
         """Create child widgets for the app."""
@@ -248,12 +342,25 @@ class MigrationDashboard(App):
                 ),
                 Container(
                     Label("Operation Statistics", id="stats_label", classes="status-label"),
-                    Horizontal(
-                        Static("Total: 0", id="stat_total"),
-                        Static("Completed: 0", id="stat_completed"),
-                        Static("Failed: 0", id="stat_failed"),
-                        Static("Remaining: 0", id="stat_remaining"),
-                        Static("Throughput: 0 msg/min", id="stat_throughput"),
+                    Vertical(
+                        Horizontal(
+                            Static("Phase: - ", id="stat_phase"),
+                            Static("Total: 0 ", id="stat_total"),
+                            Static("Fetched: 0 ", id="stat_fetched"),
+                            Static("Migrated: 0 ", id="stat_completed"),
+                            Static("Failed: 0 ", id="stat_failed"),
+                        ),
+                        Horizontal(
+                            Static("Remaining: 0 ", id="stat_remaining"),
+                            Static("Throughput: 0 msg/min ", id="stat_throughput"),
+                            Static("Domains: 0 ", id="stat_domains"),
+                            Static("Accounts: 0 ", id="stat_accounts"),
+                        ),
+                        Horizontal(
+                            Static("Current Account: - ", id="stat_current_account"),
+                            Static("Current Domain: - ", id="stat_current_domain"),
+                            Static("Current Folder: - ", id="stat_current_folder"),
+                        ),
                     ),
                     id="stats_container",
                 ),
@@ -265,16 +372,36 @@ class MigrationDashboard(App):
                 ),
                 Container(
                     Label("Operation Log", id="log_label", classes="status-label"),
-                    Log(id="migration_log", max_lines=20),
+                    RichLog(id="migration_log", markup=True, auto_scroll=True),
                     id="log_container",
                 ),
             ),
+            id="main_container",
         )
         yield Footer()
 
     def on_mount(self) -> None:
         """Called when app starts."""
-        self.log_message("Dashboard initialized. Select operation mode to begin.")
+        # Check terminal size and warn if too small
+        terminal_size = self.size
+        # Also check Rich console terminal capabilities
+        console_width = console.width if console.width else terminal_size.width
+        console_height = console.height if console.height else terminal_size.height
+        
+        if terminal_size.width < 40 or terminal_size.height < 20:
+            self.log_message(
+                f"Warning: Terminal size ({terminal_size.width}x{terminal_size.height}) is small. "
+                "Minimum recommended: 40x20. Some content may be truncated.",
+                "warning"
+            )
+        else:
+            # Show terminal info with Rich formatting
+            size_info = f"[dim]Terminal: {terminal_size.width}x{terminal_size.height}[/dim]"
+            if console_width != terminal_size.width or console_height != terminal_size.height:
+                size_info += f" [dim](Console: {console_width}x{console_height})[/dim]"
+            self.log_message(
+                f"Dashboard initialized. {size_info} Select operation mode to begin."
+            )
         self._setup_domain_table()
         self._setup_account_list()
         self._setup_mode_selector()
@@ -400,10 +527,10 @@ class MigrationDashboard(App):
             if self.accounts:
                 self._safe_mount(
                     config_form,
-                    Static(f"Will backup {len(self.accounts)} account(s) from configuration.")
+                    Static(f"[dim]Will backup {len(self.accounts)} account(s) from configuration.[/dim]")
                 )
             else:
-                self._safe_mount(config_form, Static("No accounts configured. Load config file first."))
+                self._safe_mount(config_form, Static("[dim]No accounts configured. Load config file first.[/dim]"))
             self._safe_mount(config_form, Button("Start Backup", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.RESTORE:
             config_label.update("Restore Configuration")
@@ -416,10 +543,10 @@ class MigrationDashboard(App):
             if self.accounts:
                 self._safe_mount(
                     config_form,
-                    Static(f"Will restore to {len(self.accounts)} account(s) from configuration.")
+                    Static(f"[dim]Will restore to {len(self.accounts)} account(s) from configuration.[/dim]")
                 )
             else:
-                self._safe_mount(config_form, Static("No accounts configured. Load config file first."))
+                self._safe_mount(config_form, Static("[dim]No accounts configured. Load config file first.[/dim]"))
             self._safe_mount(config_form, Button("Start Restore", id="start_button", variant="success"))
         elif self.operation_mode == OperationMode.SYNC:
             config_label.update("Sync Configuration")
@@ -449,9 +576,17 @@ class MigrationDashboard(App):
             self._start_operation()
 
     def _setup_domain_table(self) -> None:
-        """Setup domain batch table."""
+        """Setup domain batch table with responsive columns."""
         table = self.query_one("#domain_table", DataTable)
-        table.add_columns("Domain", "Status", "Progress", "Accounts", "Completed", "Failed")
+        # Use shorter column names for small terminals
+        table.add_columns(
+            "Domain",
+            "Status",
+            "Progress",
+            "Accts",
+            "Done",
+            "Failed"
+        )
         table.cursor_type = "row"
 
     def _setup_account_list(self) -> None:
@@ -487,43 +622,101 @@ class MigrationDashboard(App):
             if elapsed > 0:
                 throughput = (completed / elapsed) * 60  # messages per minute
 
-        # Update labels based on operation mode
+        # Update labels based on operation mode with Rich formatting
         stats_label = self.query_one("#stats_label", Label)
         if self.operation_mode == OperationMode.BACKUP:
-            stats_label.update("Backup Statistics")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} files/min")
+            stats_label.update("[bold]Backup Statistics[/bold]")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] files/min")
         elif self.operation_mode == OperationMode.RESTORE:
-            stats_label.update("Restore Statistics")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+            stats_label.update("[bold]Restore Statistics[/bold]")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
         elif self.operation_mode == OperationMode.SYNC:
-            stats_label.update("Sync Statistics")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+            stats_label.update("[bold]Sync Statistics[/bold]")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
         else:
-            stats_label.update("Migration Statistics")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: {throughput:.1f} msg/min")
+            stats_label.update("[bold]Migration Statistics[/bold]")
+            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
 
-        self.query_one("#stat_total", Static).update(f"Total: {total}")
-        self.query_one("#stat_completed", Static).update(f"Completed: {completed}")
-        self.query_one("#stat_failed", Static).update(f"Failed: {failed}")
-        self.query_one("#stat_remaining", Static).update(f"Remaining: {remaining}")
+        # Format numbers with Rich markup for better readability
+        # Use thousands separators for large numbers
+        def format_number(num: int) -> str:
+            """Format number with thousands separators."""
+            return f"{num:,}" if num >= 1000 else str(num)
+        
+        # Update phase indicator with color coding
+        phase_display = self.current_phase.title() if self.current_phase != "idle" else "-"
+        if self.current_phase == "fetching":
+            phase_text = f"Phase: [bold yellow]{phase_display}[/bold yellow]"
+        elif self.current_phase == "migrating":
+            phase_text = f"Phase: [bold cyan]{phase_display}[/bold cyan]"
+        else:
+            phase_text = f"Phase: [dim]{phase_display}[/dim]"
+        self.query_one("#stat_phase", Static).update(phase_text)
+        
+        self.query_one("#stat_total", Static).update(f"Total: [bold]{format_number(total)}[/bold]")
+        
+        # Show fetched count only during migration mode
+        if self.operation_mode == OperationMode.MIGRATE:
+            fetched_display = format_number(self.fetched_messages)
+            if self.current_phase == "fetching":
+                self.query_one("#stat_fetched", Static).update(f"Fetched: [bold yellow]{fetched_display}[/bold yellow]")
+            else:
+                self.query_one("#stat_fetched", Static).update(f"Fetched: [dim]{fetched_display}[/dim]")
+        else:
+            self.query_one("#stat_fetched", Static).update(f"Fetched: [dim]-[/dim]")
+        
+        # Completed messages are actually migrated messages during migration
+        if self.operation_mode == OperationMode.MIGRATE:
+            self.query_one("#stat_completed", Static).update(f"Migrated: [bold green]{format_number(completed)}[/bold green]")
+        else:
+            self.query_one("#stat_completed", Static).update(f"Completed: [bold green]{format_number(completed)}[/bold green]")
+        
+        self.query_one("#stat_failed", Static).update(f"Failed: [bold red]{format_number(failed)}[/bold red]")
+        self.query_one("#stat_remaining", Static).update(f"Remaining: [bold yellow]{format_number(remaining)}[/bold yellow]")
+        
+        # Update domain/account stats with Rich markup
+        self.query_one("#stat_domains", Static).update(f"Domains: [bold cyan]{format_number(self.total_domains)}[/bold cyan]")
+        self.query_one("#stat_accounts", Static).update(f"Accounts: [bold cyan]{format_number(self.total_accounts)}[/bold cyan]")
+        current_account_display = self.current_account or "-"
+        current_domain_display = self.current_domain or "-"
+        current_folder_display = self.current_folder or "-"
+        self.query_one("#stat_current_account", Static).update(f"Current Account: [bold]{current_account_display}[/bold]")
+        self.query_one("#stat_current_domain", Static).update(f"Current Domain: [bold]{current_domain_display}[/bold]")
+        self.query_one("#stat_current_folder", Static).update(f"Current Folder: [bold cyan]{current_folder_display}[/bold cyan]")
 
     def _update_domain_table(self) -> None:
-        """Update domain batch table."""
+        """Update domain batch table with Rich formatting."""
         table = self.query_one("#domain_table", DataTable)
         table.clear()
 
         for domain, batch in self.batches.items():
             status_icon = self._get_status_icon(batch.status)
             progress = self._calculate_batch_progress(batch)
-            progress_str = f"{progress:.1f}%"
+            
+            # Format progress with color based on completion
+            if progress >= 100:
+                progress_str = f"[green]{progress:.1f}%[/green]"
+            elif progress >= 50:
+                progress_str = f"[yellow]{progress:.1f}%[/yellow]"
+            else:
+                progress_str = f"[blue]{progress:.1f}%[/blue]"
+            
+            # Format status with appropriate styling
+            status_text = f"{status_icon} {batch.status.value}"
+            if batch.status == BatchStatus.COMPLETED:
+                status_text = f"[green]{status_text}[/green]"
+            elif batch.status == BatchStatus.FAILED:
+                status_text = f"[red]{status_text}[/red]"
+            elif batch.status == BatchStatus.IN_PROGRESS:
+                status_text = f"[yellow]{status_text}[/yellow]"
 
             table.add_row(
-                domain,
-                f"{status_icon} {batch.status.value}",
+                f"[bold]{domain}[/bold]",
+                status_text,
                 progress_str,
-                str(batch.total_accounts),
-                str(batch.accounts_completed),
-                str(batch.accounts_failed),
+                f"[cyan]{batch.total_accounts}[/cyan]",
+                f"[green]{batch.accounts_completed}[/green]",
+                f"[red]{batch.accounts_failed}[/red]",
             )
 
     def _update_account_list(self) -> None:
@@ -580,19 +773,41 @@ class MigrationDashboard(App):
         return (batch.accounts_completed / batch.total_accounts) * 100.0
 
     def log_message(self, message: str, level: str = "info", domain: Optional[str] = None):
-        """Log a message to the log widget with optional domain context."""
-        log_widget = self.query_one("#migration_log", Log)
+        """Log a message to the RichLog widget with optional domain context.
+        
+        Uses Rich Text objects for better performance and styling control.
+        RichLog properly handles multi-line messages and Rich markup.
+        """
+        log_widget = self.query_one("#migration_log", RichLog)
         timestamp = datetime.now().strftime("%H:%M:%S")
-        domain_prefix = f"[{domain}] " if domain else ""
-
+        
+        # Build the message using Rich Text object for better performance
+        # and more precise styling control
+        text = Text()
+        
+        # Add timestamp with dim style
+        text.append(f"[{timestamp}] ", style="dim")
+        
+        # Add domain prefix if provided
+        if domain:
+            text.append(f"[{domain}] ", style="cyan dim")
+        
+        # Add level prefix with appropriate styling
         if level == "error":
-            log_widget.write(f"[{timestamp}] [red]ERROR: {domain_prefix}{message}[/red]")
+            text.append("ERROR: ", style="bold red")
+            text.append(message, style="red")
         elif level == "warning":
-            log_widget.write(f"[{timestamp}] [yellow]WARNING: {domain_prefix}{message}[/yellow]")
+            text.append("WARNING: ", style="bold yellow")
+            text.append(message, style="yellow")
         elif level == "success":
-            log_widget.write(f"[{timestamp}] [green]SUCCESS: {domain_prefix}{message}[/green]")
+            text.append("SUCCESS: ", style="bold green")
+            text.append(message, style="green")
         else:
-            log_widget.write(f"[{timestamp}] {domain_prefix}{message}")
+            text.append(message)
+        
+        # RichLog handles multi-line messages automatically when markup=True
+        # Using Text object provides better performance than markup strings
+        log_widget.write(text)
 
     def _start_operation(self) -> None:
         """Start the selected operation."""
@@ -615,6 +830,12 @@ class MigrationDashboard(App):
         self.is_paused = False
         self.should_stop = False
         self.start_time = datetime.now()
+        # Reset progress tracking
+        self.fetched_messages = 0
+        self.completed_messages = 0
+        self.failed_messages = 0
+        self.total_messages = 0
+        self.current_phase = "idle"
         self.log_message("Starting email migration...", "success")
 
         # Initialize batches from processor
@@ -626,7 +847,14 @@ class MigrationDashboard(App):
             return
 
         # Setup progress callback
-        def progress_callback(current: int, total: int, message: str):
+        def progress_callback(
+            current: int, 
+            total: int, 
+            message: str, 
+            migrated_count: Optional[int] = None,
+            failed_count: Optional[int] = None,
+            folder: Optional[str] = None
+        ):
             """Progress callback for migration."""
             domain = None
             if "[" in message and "]" in message:
@@ -636,9 +864,77 @@ class MigrationDashboard(App):
                     domain = message[start + 1 : end]
                     message = message[end + 1 :].strip()
 
-            self.log_message(message, domain=domain)
-            self.completed_messages = current
-            self.total_messages = total
+            # Determine current phase based on message content
+            message_lower = message.lower()
+            is_fetching = "fetching" in message_lower and "migration" not in message_lower
+            is_migrating = "migration" in message_lower or (migrated_count is not None)
+            
+            # Update phase indicator
+            if is_fetching:
+                self.current_phase = "fetching"
+            elif is_migrating:
+                self.current_phase = "migrating"
+            elif "complete" in message_lower or "finished" in message_lower:
+                # Keep current phase until next operation starts
+                pass
+            elif "starting" in message_lower or "connecting" in message_lower or "counting" in message_lower:
+                self.current_phase = "fetching"  # Starting operations begin with fetching
+            
+            # Update statistics with detailed info if provided
+            # Track fetching and migration separately
+            if is_fetching:
+                # Fetching phase - track fetched messages
+                self.fetched_messages = current
+                self.total_messages = total
+                # Don't update completed_messages during fetch
+                if migrated_count is None:
+                    # Keep previous completed count if not provided
+                    pass
+            elif migrated_count is not None:
+                # Migration phase - use actual migrated count
+                self.completed_messages = migrated_count
+                self.total_messages = total
+                # Preserve fetched_messages from fetch phase
+                # Only update if it's still 0 (fetch phase wasn't tracked properly)
+                if self.fetched_messages == 0 and total > 0:
+                    # If we didn't track fetching properly, use total as fetched
+                    # (since all messages were fetched before migration starts)
+                    self.fetched_messages = total
+            else:
+                # Default: assume progress means processed (for backward compatibility)
+                # If message indicates migration, treat as migrated; otherwise as fetched
+                if is_migrating:
+                    self.completed_messages = current
+                else:
+                    self.fetched_messages = current
+                self.total_messages = total
+                
+            if failed_count is not None:
+                self.failed_messages = failed_count
+                
+            # Update current folder being processed
+            if folder:
+                self.current_folder = folder
+                # Extract domain from folder if possible for domain tracking
+                if not self.current_domain:
+                    self.current_domain = folder.split('.')[-1] if '.' in folder else None
+            
+            # Only log important messages (errors, completion, starting), not progress updates
+            # Progress is shown in statistics and domain batch view only
+            # Specifically exclude fetching/migration progress messages
+            should_log = (
+                any(keyword in message_lower for keyword in ["error", "failed", "starting migration", "no messages"]) or
+                ("complete" in message_lower and "progress" not in message_lower)
+            )
+            if should_log:
+                self.log_message(message, domain=domain)
+            
+            # Update statistics display (this shows progress in the stats panel)
+            # Note: _update_display() also calls _update_statistics(), but calling it here ensures immediate update
+            self._update_statistics()
+            
+            # Update domain/account views to show progress
+            self._update_display()
 
         if self.batch_processor.progress_callback is None:
             self.batch_processor.progress_callback = progress_callback
@@ -770,23 +1066,80 @@ class MigrationDashboard(App):
                 self.is_migrating = False
 
     async def _run_backup(self) -> None:
-        """Run backup in background worker."""
+        """Run backup in background worker using imap-tools."""
         worker = get_current_worker()
 
         try:
             total_exported = 0
+            
+            # Group accounts by domain for domain-level notifications
+            # Build domain tracking
+            domain_accounts: Dict[str, List[AccountConfig]] = {}
+            domain_completed: Dict[str, int] = {}
+            domain_total: Dict[str, int] = {}
+            domain_exported: Dict[str, int] = {}
+            
+            for account in self.accounts:
+                try:
+                    domain = extract_domain_from_username(account.source_username)
+                except ValueError:
+                    # If domain extraction fails, use "unknown"
+                    domain = "unknown"
+                
+                if domain not in domain_accounts:
+                    domain_accounts[domain] = []
+                    domain_completed[domain] = 0
+                    domain_total[domain] = 0
+                    domain_exported[domain] = 0
+                domain_accounts[domain].append(account)
+                domain_total[domain] += 1
+            
+            # Update stats for display
+            self.total_domains = len(domain_accounts)
+            self.total_accounts = len(self.accounts)
+            
             for account in self.accounts:
                 if worker.is_cancelled:
                     break
 
-                self.log_message(f"Backing up account: {account.name}...")
-                account_backup_path = self.backup_path / account.name
+                self.log_message(f"Backing up account: {account.name} ({account.source_username})...")
+                
+                # Update current account/domain for stats display
+                try:
+                    self.current_domain = extract_domain_from_username(account.source_username)
+                except ValueError:
+                    self.current_domain = "unknown"
+                self.current_account = account.name
+                
+                # Sanitize email address for filesystem path
+                # Replace @ with _at_ and other problematic characters
+                sanitized_email = account.source_username.replace("@", "_at_").replace("/", "_").replace("\\", "_")
+                account_backup_path = self.backup_path / sanitized_email
 
-                source_client = EmailClient(
-                    account.source_host, account.source_port, account.source_use_ssl
-                )
-                if not source_client.connect(account.source_username, account.source_password):
-                    self.log_message(f"Failed to connect to source for {account.name}", "error")
+                # Create MailBox connection using imap-tools
+                mailbox = None
+                try:
+                    # Determine MailBox class based on SSL/TLS settings
+                    if account.source_use_ssl:
+                        mailbox = MailBox(account.source_host, port=account.source_port)
+                    else:
+                        from imap_tools import MailBoxUnencrypted
+                        mailbox = MailBoxUnencrypted(account.source_host, port=account.source_port)
+                    
+                    # Login to mailbox
+                    mailbox.login(account.source_username, account.source_password)
+                except Exception as e:
+                    error_msg = f"Failed to connect to source for {account.name}: {str(e)}"
+                    self.log_message(error_msg, "error")
+                    self.failed_messages += 1
+                    
+                    # Send error notification
+                    if not worker.is_cancelled and self.notification_service:
+                        self.notification_service.send_error(
+                            error_type="Backup Connection Error",
+                            message=str(e),
+                            account_name=f"{account.name} ({account.source_username})"
+                        )
                     continue
 
                 try:
@@ -800,7 +1153,7 @@ class MigrationDashboard(App):
                         self.total_messages = max(self.total_messages, total_exported + total)
 
                     results = await asyncio.to_thread(
-                        backup_op.export_all_folders, source_client, progress_callback
+                        backup_op.export_all_folders, mailbox, progress_callback
                     )
 
                     account_exported = sum(
@@ -810,18 +1163,65 @@ class MigrationDashboard(App):
                     self.log_message(
                         f"Backed up {account_exported} messages from {account.name}", "success"
                     )
+                    
+                    # Track domain progress
+                    try:
+                        domain = extract_domain_from_username(account.source_username)
+                    except ValueError:
+                        domain = "unknown"
+                    
+                    domain_completed[domain] += 1
+                    domain_exported[domain] += account_exported
+                    
+                    # Send notification for each account as it completes
+                    if not worker.is_cancelled and self.notification_service:
+                        self.notification_service.send_account_complete(
+                            account_name=f"Backup for {account.name} ({account.source_username})",
+                            migrated=account_exported,
+                            failed=0,
+                            total=account_exported,
+                        )
+                    
+                    # Check if all accounts for this domain are complete
+                    if not worker.is_cancelled and domain_completed[domain] >= domain_total[domain]:
+                        if self.notification_service:
+                            self.notification_service.send_domain_batch_complete(
+                                domain=domain,
+                                accounts_completed=domain_completed[domain],
+                                total_accounts=domain_total[domain],
+                            )
+                        self.log_message(
+                            f"Domain {domain} backup complete: {domain_exported[domain]} messages from {domain_completed[domain]} accounts",
+                            "success"
+                        )
+                except Exception as e:
+                    # Handle backup operation failures
+                    error_msg = f"Backup failed for {account.name}: {str(e)}"
+                    self.log_message(error_msg, "error")
+                    self.failed_messages += 1
+                    
+                    # Track domain failure
+                    try:
+                        domain = extract_domain_from_username(account.source_username)
+                    except ValueError:
+                        domain = "unknown"
+                    
+                    # Send error notification with full error details
+                    if not worker.is_cancelled and self.notification_service:
+                        self.notification_service.send_error(
+                            error_type="Backup Operation Error",
+                            message=str(e),
+                            account_name=f"{account.name} ({account.source_username})"
+                        )
                 finally:
-                    source_client.disconnect()
+                    if mailbox:
+                        try:
+                            mailbox.logout()
+                        except Exception:
+                            pass  # Ignore logout errors
 
             if not worker.is_cancelled:
                 self.log_message(f"Backup complete! Total: {total_exported} messages", "success")
-                if self.notification_service:
-                    self.notification_service.send_account_complete(
-                        account_name="Backup",
-                        migrated=total_exported,
-                        failed=0,
-                        total=total_exported,
-                    )
                 self.is_migrating = False
 
         except Exception as e:
@@ -829,7 +1229,7 @@ class MigrationDashboard(App):
                 self.log_message(f"Backup error: {str(e)}", "error")
                 if self.notification_service:
                     self.notification_service.send_error(
-                        error_type="Backup Error", message=str(e), account_name="Backup"
+                        error_type="Backup Error", message=str(e), account_name=f"Backup for {account.source_username}"
                     )
                 self.is_migrating = False
 
@@ -843,16 +1243,26 @@ class MigrationDashboard(App):
                 if worker.is_cancelled:
                     break
 
-                account_backup_path = self.restore_path / account.name
+                # Sanitize email address for filesystem path (same as backup)
+                sanitized_email = account.source_username.replace("@", "_at_").replace("/", "_").replace("\\", "_")
+                account_backup_path = self.restore_path / sanitized_email
                 if not account_backup_path.exists():
                     self.log_message(f"Backup not found for {account.name}, skipping...", "warning")
                     continue
 
                 self.log_message(f"Restoring account: {account.name}...")
 
-                dest_client = EmailClient(account.dest_host, account.dest_port, account.dest_use_ssl)
-                if not dest_client.connect(account.dest_username, account.dest_password):
-                    self.log_message(f"Failed to connect to destination for {account.name}", "error")
+                # Create MailBox connection using imap-tools
+                try:
+                    if account.dest_use_ssl:
+                        dest_mailbox = MailBox(account.dest_host, port=account.dest_port)
+                    else:
+                        dest_mailbox = MailBoxUnencrypted(account.dest_host, port=account.dest_port)
+                    
+                    # Login to mailbox
+                    dest_mailbox.login(account.dest_username, account.dest_password)
+                except Exception as e:
+                    self.log_message(f"Failed to connect to destination for {account.name}: {e}", "error")
                     continue
 
                 try:
@@ -866,7 +1276,7 @@ class MigrationDashboard(App):
                         self.total_messages = max(self.total_messages, total_imported + total)
 
                     results = await asyncio.to_thread(
-                        restore_op.import_all_folders, dest_client, progress_callback
+                        restore_op.import_all_folders, dest_mailbox, progress_callback
                     )
 
                     account_imported = sum(
@@ -877,7 +1287,7 @@ class MigrationDashboard(App):
                         f"Restored {account_imported} messages to {account.name}", "success"
                     )
                 finally:
-                    dest_client.disconnect()
+                    dest_mailbox.logout()
 
             if not worker.is_cancelled:
                 self.log_message(f"Restore complete! Total: {total_imported} messages", "success")
@@ -912,24 +1322,29 @@ class MigrationDashboard(App):
 
                 self.log_message(f"Syncing account: {account.name}...")
 
-                source_client = EmailClient(
-                    account.source_host, account.source_port, account.source_use_ssl
-                )
-                dest_client = EmailClient(account.dest_host, account.dest_port, account.dest_use_ssl)
-
-                if not source_client.connect(account.source_username, account.source_password):
-                    self.log_message(f"Failed to connect to source for {account.name}", "error")
-                    continue
-
-                if not dest_client.connect(account.dest_username, account.dest_password):
-                    self.log_message(f"Failed to connect to destination for {account.name}", "error")
-                    source_client.disconnect()
+                # Create MailBox connections using imap-tools
+                try:
+                    if account.source_use_ssl:
+                        source_mailbox = MailBox(account.source_host, port=account.source_port)
+                    else:
+                        source_mailbox = MailBoxUnencrypted(account.source_host, port=account.source_port)
+                    
+                    if account.dest_use_ssl:
+                        dest_mailbox = MailBox(account.dest_host, port=account.dest_port)
+                    else:
+                        dest_mailbox = MailBoxUnencrypted(account.dest_host, port=account.dest_port)
+                    
+                    # Login to mailboxes
+                    source_mailbox.login(account.source_username, account.source_password)
+                    dest_mailbox.login(account.dest_username, account.dest_password)
+                except Exception as e:
+                    self.log_message(f"Failed to connect for {account.name}: {e}", "error")
                     continue
 
                 try:
                     sync_op = SyncOperation(
-                        source_client=source_client,
-                        dest_client=dest_client,
+                        source_mailbox=source_mailbox,
+                        dest_mailbox=dest_mailbox,
                         strategy=self.sync_strategy,
                         state_manager=state_manager,
                     )
@@ -952,8 +1367,14 @@ class MigrationDashboard(App):
                         f"Synced {account_synced} messages for {account.name}", "success"
                     )
                 finally:
-                    source_client.disconnect()
-                    dest_client.disconnect()
+                    try:
+                        source_mailbox.logout()
+                    except Exception:
+                        pass
+                    try:
+                        dest_mailbox.logout()
+                    except Exception:
+                        pass
 
             if not worker.is_cancelled:
                 self.log_message(f"Sync complete! Total: {total_synced} messages", "success")

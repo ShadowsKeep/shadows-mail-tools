@@ -66,6 +66,7 @@ class NotificationService:
         """
         self.webhook_url = webhook_url
         self._request_times: deque = deque(maxlen=RATE_LIMIT_REQUESTS)
+        self._thread_id: Optional[int] = None  # Thread ID for threaded notifications
 
     def _check_rate_limit(self) -> bool:
         """
@@ -146,15 +147,35 @@ class NotificationService:
 
         return embed
 
-    def _send_webhook(self, embed: Dict) -> bool:
+    def _extract_channel_id_from_webhook(self) -> Optional[int]:
+        """
+        Extract channel ID from webhook URL by parsing the webhook info.
+
+        Returns:
+            Channel ID if available, None otherwise
+        """
+        if not self.webhook_url:
+            return None
+        
+        try:
+            # Discord webhook format: https://discord.com/api/webhooks/{webhook_id}/{webhook_token}
+            # We need to make a GET request to get channel_id
+            # But webhooks don't expose this easily, so we'll use the thread_id from the first message
+            # For now, return None and let the thread_id be set from the first message response
+            return None
+        except Exception:
+            return None
+
+    def _send_webhook(self, embed: Dict, thread_id: Optional[int] = None) -> Optional[int]:
         """
         Send webhook request with retry logic.
 
         Args:
             embed: Discord embed dictionary
+            thread_id: Optional thread ID to send message in thread
 
         Returns:
-            True if successful, False otherwise
+            Message ID if wait=true was used and message created, True if successful, False otherwise
         """
         if not self.webhook_url:
             logger.debug("No webhook URL configured, skipping notification")
@@ -164,12 +185,26 @@ class NotificationService:
         self._check_rate_limit()
 
         payload = {"embeds": [embed]}
+        
+        # Build webhook URL - add ?wait=true to get message ID, and thread_id if provided
+        webhook_url = self.webhook_url
+        if thread_id or self._thread_id:
+            # Use stored thread_id if provided, otherwise use parameter
+            use_thread_id = thread_id if thread_id is not None else self._thread_id
+            if use_thread_id:
+                separator = "&" if "?" in webhook_url else "?"
+                webhook_url = f"{webhook_url}{separator}thread_id={use_thread_id}"
+        
+        # Add ?wait=true to get message ID for first message (to create thread)
+        if not self._thread_id and thread_id is None:
+            separator = "&" if "?" in webhook_url else "?"
+            webhook_url = f"{webhook_url}{separator}wait=true"
 
         # Retry logic with exponential backoff
         for attempt in range(MAX_RETRIES):
             try:
                 response = requests.post(
-                    self.webhook_url,
+                    webhook_url,
                     json=payload,
                     timeout=REQUEST_TIMEOUT,
                     headers={"Content-Type": "application/json"},
@@ -179,7 +214,34 @@ class NotificationService:
                 self._record_request()
 
                 # Check response status
-                if response.status_code == 204:  # Discord returns 204 on success
+                if response.status_code == 200:  # Discord returns 200 with message object when wait=true
+                    try:
+                        message_data = response.json()
+                        message_id = message_data.get("id")
+                        channel_id = message_data.get("channel_id")
+                        sanitized_url = sanitize_webhook_url(self.webhook_url)
+                        logger.debug(f"Notification sent successfully to {sanitized_url}, message ID: {message_id}")
+                        
+                        # If we don't have a thread_id yet, check if this is in a thread
+                        # For forum channels, we get thread_id in the response
+                        # For regular channels with threads, we need to check the channel_id
+                        if not self._thread_id:
+                            thread_id = message_data.get("thread", {}).get("id") if message_data.get("thread") else None
+                            if thread_id:
+                                # Message was posted in an existing thread
+                                self._thread_id = int(thread_id)
+                            elif channel_id:
+                                # For forum channels, the channel_id of the message IS the thread
+                                # We can use this channel_id as the thread_id for subsequent messages
+                                # Store channel_id as thread_id - in forum channels this works
+                                self._thread_id = int(channel_id)
+                        
+                        return int(message_id) if message_id else True
+                    except (ValueError, KeyError) as e:
+                        logger.warning(f"Failed to parse message response: {e}")
+                        # If we can't parse message ID, just return True
+                        return True
+                elif response.status_code == 204:  # Discord returns 204 on success (no wait)
                     sanitized_url = sanitize_webhook_url(self.webhook_url)
                     logger.debug(f"Notification sent successfully to {sanitized_url}")
                     return True
@@ -225,6 +287,44 @@ class NotificationService:
 
         return False
 
+    def send_migration_started(
+        self, total_accounts: int, total_batches: int, migration_id: Optional[str] = None
+    ) -> bool:
+        """
+        Send initial migration started notification and create thread.
+
+        Args:
+            total_accounts: Total number of accounts to migrate
+            total_batches: Total number of domain batches
+            migration_id: Optional migration identifier
+
+        Returns:
+            True if notification sent successfully, False otherwise
+        """
+        title = f"📧 Migration Started"
+        description = f"**Email Migration** has begun"
+        
+        fields = {
+            "Operation": "📧 Email Migration",
+            "Total Accounts": str(total_accounts),
+            "Total Batches": str(total_batches),
+        }
+        
+        if migration_id:
+            fields["Migration ID"] = migration_id
+
+        embed = self._create_embed("migration_started", title, description, fields)
+
+        try:
+            # Send with wait=true to get message ID for threading
+            result = self._send_webhook(embed, thread_id=None)
+            if result:
+                logger.info(f"Migration started notification sent, thread_id: {self._thread_id}")
+            return bool(result)
+        except Exception as e:
+            logger.error(f"Failed to send migration started notification: {e}", exc_info=True)
+            return False
+
     def send_account_complete(
         self, account_name: str, migrated: int, failed: int, total: int
     ) -> bool:
@@ -240,20 +340,23 @@ class NotificationService:
         Returns:
             True if notification sent successfully, False otherwise
         """
-        title = f"✅ Account Migration Complete: {account_name}"
-        description = f"Migration completed for account **{account_name}**"
+        title = f"📧 Account Migration Complete: {account_name}"
+        description = f"**Migration** completed for account **{account_name}**"
 
         fields = {
+            "Operation": "📧 Email Migration",
             "Total Messages": str(total),
-            "Migrated": str(migrated),
-            "Failed": str(failed),
+            "Migrated": f"✅ {migrated}",
+            "Failed": f"❌ {failed}" if failed > 0 else "✅ 0",
             "Success Rate": f"{(migrated / total * 100):.1f}%" if total > 0 else "0%",
         }
 
         embed = self._create_embed("account_complete", title, description, fields)
 
         try:
-            return self._send_webhook(embed)
+            # Send in thread if available
+            result = self._send_webhook(embed, thread_id=self._thread_id)
+            return bool(result)
         except Exception as e:
             # Log error but don't raise - migration should continue
             logger.error(f"Failed to send account completion notification: {e}", exc_info=True)
@@ -273,12 +376,13 @@ class NotificationService:
         Returns:
             True if notification sent successfully, False otherwise
         """
-        title = f"✅ Domain Batch Complete: {domain}"
-        description = f"All accounts for domain **{domain}** have been migrated"
+        title = f"📧 Domain Batch Migration Complete: {domain}"
+        description = f"**Migration** batch completed for domain **{domain}**"
 
         fields = {
+            "Operation": "📧 Email Migration",
             "Domain": domain,
-            "Accounts Completed": f"{accounts_completed}/{total_accounts}",
+            "Accounts Completed": f"✅ {accounts_completed}/{total_accounts}",
             "Completion Rate": f"{(accounts_completed / total_accounts * 100):.1f}%"
             if total_accounts > 0
             else "0%",
@@ -287,7 +391,9 @@ class NotificationService:
         embed = self._create_embed("domain_batch_complete", title, description, fields)
 
         try:
-            return self._send_webhook(embed)
+            # Send in thread if available
+            result = self._send_webhook(embed, thread_id=self._thread_id)
+            return bool(result)
         except Exception as e:
             # Log error but don't raise - migration should continue
             logger.error(f"Failed to send domain batch completion notification: {e}", exc_info=True)
@@ -315,7 +421,9 @@ class NotificationService:
         embed = self._create_embed("error", title, description, fields)
 
         try:
-            return self._send_webhook(embed)
+            # Send in thread if available
+            result = self._send_webhook(embed, thread_id=self._thread_id)
+            return bool(result)
         except Exception as e:
             # Log error but don't raise - migration should continue
             logger.error(f"Failed to send error notification: {e}", exc_info=True)

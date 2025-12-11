@@ -348,21 +348,31 @@ def backup(config: Optional[str], output_dir: str, account: Optional[str]):
         for acc in accounts:
             click.echo(f"Backing up account: {acc.name}...")
 
-            from shadows_mail_tools.email_client import EmailClient
+            from imap_tools import MailBox, MailBoxUnencrypted
 
-            source_client = EmailClient(acc.source_host, acc.source_port, acc.source_use_ssl)
-            if not source_client.connect(acc.source_username, acc.source_password):
-                click.echo(f"Failed to connect to source for {acc.name}", err=True)
+            # Create MailBox connection using imap-tools
+            try:
+                if acc.source_use_ssl:
+                    mailbox = MailBox(acc.source_host, port=acc.source_port)
+                else:
+                    mailbox = MailBoxUnencrypted(acc.source_host, port=acc.source_port)
+                
+                # Login to mailbox
+                mailbox.login(acc.source_username, acc.source_password)
+            except Exception as e:
+                click.echo(f"Failed to connect to source for {acc.name}: {e}", err=True)
                 continue
 
             try:
-                backup_op = MaildirBackup(output_path / acc.name)
-                results = backup_op.export_all_folders(source_client)
+                # Sanitize email address for filesystem path
+                sanitized_email = acc.source_username.replace("@", "_at_").replace("/", "_").replace("\\", "_")
+                backup_op = MaildirBackup(output_path / sanitized_email)
+                results = backup_op.export_all_folders(mailbox)
 
                 total_messages = sum(folder_stats.get("exported", 0) for folder_stats in results.values())
                 click.echo(f"  Backed up {total_messages} messages from {len(results)} folders")
             finally:
-                source_client.disconnect()
+                mailbox.logout()
 
         click.echo("Backup complete!")
 
@@ -416,30 +426,40 @@ def restore(config: Optional[str], input_dir: str, account: Optional[str]):
         click.echo(f"Starting restore from {input_path}...")
 
         for acc in accounts:
-            account_backup_path = input_path / acc.name
+            # Sanitize email address for filesystem path (same as backup)
+            sanitized_email = acc.source_username.replace("@", "_at_").replace("/", "_").replace("\\", "_")
+            account_backup_path = input_path / sanitized_email
             if not account_backup_path.exists():
                 click.echo(f"Backup not found for {acc.name}, skipping...", err=True)
                 continue
 
             click.echo(f"Restoring account: {acc.name}...")
 
-            from shadows_mail_tools.email_client import EmailClient
+            from imap_tools import MailBox, MailBoxUnencrypted
 
-            dest_client = EmailClient(acc.dest_host, acc.dest_port, acc.dest_use_ssl)
-            if not dest_client.connect(acc.dest_username, acc.dest_password):
-                click.echo(f"Failed to connect to destination for {acc.name}", err=True)
+            # Create MailBox connection using imap-tools
+            try:
+                if acc.dest_use_ssl:
+                    dest_mailbox = MailBox(acc.dest_host, port=acc.dest_port)
+                else:
+                    dest_mailbox = MailBoxUnencrypted(acc.dest_host, port=acc.dest_port)
+                
+                # Login to mailbox
+                dest_mailbox.login(acc.dest_username, acc.dest_password)
+            except Exception as e:
+                click.echo(f"Failed to connect to destination for {acc.name}: {e}", err=True)
                 continue
 
             try:
                 restore_op = MaildirRestore(account_backup_path)
-                results = restore_op.import_all_folders(dest_client)
+                results = restore_op.import_all_folders(dest_mailbox)
 
                 total_messages = sum(
                     folder_stats.get("imported", 0) for folder_stats in results.values()
                 )
                 click.echo(f"  Restored {total_messages} messages to {len(results)} folders")
             finally:
-                dest_client.disconnect()
+                dest_mailbox.logout()
 
         click.echo("Restore complete!")
 
@@ -500,24 +520,31 @@ def sync(config: Optional[str], strategy: str, account: Optional[str]):
         for acc in accounts:
             click.echo(f"Syncing account: {acc.name}...")
 
-            from shadows_mail_tools.email_client import EmailClient
+            from imap_tools import MailBox, MailBoxUnencrypted
 
-            source_client = EmailClient(acc.source_host, acc.source_port, acc.source_use_ssl)
-            dest_client = EmailClient(acc.dest_host, acc.dest_port, acc.dest_use_ssl)
-
-            if not source_client.connect(acc.source_username, acc.source_password):
-                click.echo(f"Failed to connect to source for {acc.name}", err=True)
-                continue
-
-            if not dest_client.connect(acc.dest_username, acc.dest_password):
-                click.echo(f"Failed to connect to destination for {acc.name}", err=True)
-                source_client.disconnect()
+            # Create MailBox connections using imap-tools
+            try:
+                if acc.source_use_ssl:
+                    source_mailbox = MailBox(acc.source_host, port=acc.source_port)
+                else:
+                    source_mailbox = MailBoxUnencrypted(acc.source_host, port=acc.source_port)
+                
+                if acc.dest_use_ssl:
+                    dest_mailbox = MailBox(acc.dest_host, port=acc.dest_port)
+                else:
+                    dest_mailbox = MailBoxUnencrypted(acc.dest_host, port=acc.dest_port)
+                
+                # Login to mailboxes
+                source_mailbox.login(acc.source_username, acc.source_password)
+                dest_mailbox.login(acc.dest_username, acc.dest_password)
+            except Exception as e:
+                click.echo(f"Failed to connect for {acc.name}: {e}", err=True)
                 continue
 
             try:
                 sync_op = SyncOperation(
-                    source_client=source_client,
-                    dest_client=dest_client,
+                    source_mailbox=source_mailbox,
+                    dest_mailbox=dest_mailbox,
                     strategy=sync_strategy,
                     state_manager=state_manager,
                 )
@@ -527,8 +554,14 @@ def sync(config: Optional[str], strategy: str, account: Optional[str]):
                 total_synced = sum(folder_stats.get("synced", 0) for folder_stats in results.values())
                 click.echo(f"  Synced {total_synced} messages across {len(results)} folders")
             finally:
-                source_client.disconnect()
-                dest_client.disconnect()
+                try:
+                    source_mailbox.logout()
+                except Exception:
+                    pass
+                try:
+                    dest_mailbox.logout()
+                except Exception:
+                    pass
 
         click.echo("Sync complete!")
 

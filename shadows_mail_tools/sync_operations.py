@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from shadows_mail_tools.email_client import EmailClient
+from imap_tools import MailBox
 from shadows_mail_tools.state_manager import StateManager
 
 logger = logging.getLogger(__name__)
@@ -49,60 +49,46 @@ def _extract_message_id(message_data: bytes) -> Optional[str]:
         return None
 
 
-def _fetch_uids(client: EmailClient, folder: str) -> List[str]:
+def _fetch_uids(mailbox: MailBox, folder: str) -> List[str]:
     """
     Fetch UIDs for all messages in folder.
 
     Args:
-        client: Email client
+        mailbox: MailBox instance
         folder: Folder name
 
     Returns:
         List of UID strings
     """
-    if not client.authenticated or not client.connection:
-        return []
-
     try:
-        status, _ = client.connection.select(folder, readonly=True)
-        if status != "OK":
-            return []
-
-        # Search using UID
-        status, data = client.connection.uid("search", None, "ALL")
-        if status != "OK" or not data:
-            return []
-
-        uids = data[0].split() if data[0] else []
-        return [uid.decode() if isinstance(uid, bytes) else str(uid) for uid in uids]
+        mailbox.folder.set(folder)
+        uids = mailbox.uids()
+        return [str(uid) for uid in uids]
     except Exception as e:
         logger.error(f"Error fetching UIDs for {folder}: {e}")
         return []
 
 
-def _fetch_message_by_uid(client: EmailClient, folder: str, uid: str) -> Optional[bytes]:
+def _fetch_message_by_uid(mailbox: MailBox, folder: str, uid: str) -> Optional[bytes]:
     """
     Fetch message data by UID.
 
     Args:
-        client: Email client
+        mailbox: MailBox instance
         folder: Folder name
         uid: Message UID
 
     Returns:
         Message data bytes or None
     """
-    if not client.authenticated or not client.connection:
-        return None
-
     try:
-        status, data = client.connection.uid("fetch", uid, "(RFC822)")
-        if status != "OK" or not data:
-            return None
-
-        if isinstance(data[0], tuple) and len(data[0]) > 1:
-            return data[0][1] if isinstance(data[0][1], bytes) else None
-
+        mailbox.folder.set(folder)
+        # Fetch message by UID using imap-tools
+        # Fetch messages and find the one with matching UID
+        messages = list(mailbox.fetch())
+        for msg in messages:
+            if str(msg.uid) == str(uid):
+                return msg.obj.as_bytes()
         return None
     except Exception as e:
         logger.error(f"Error fetching message UID {uid}: {e}")
@@ -114,8 +100,8 @@ class SyncOperation:
 
     def __init__(
         self,
-        source_client: EmailClient,
-        dest_client: EmailClient,
+        source_mailbox: MailBox,
+        dest_mailbox: MailBox,
         strategy: SyncStrategy = SyncStrategy.ONE_WAY,
         state_manager: Optional[StateManager] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
@@ -124,14 +110,14 @@ class SyncOperation:
         Initialize sync operation.
 
         Args:
-            source_client: Source email client
-            dest_client: Destination email client
+            source_mailbox: Source MailBox instance (already logged in)
+            dest_mailbox: Destination MailBox instance (already logged in)
             strategy: Sync strategy (default: ONE_WAY)
             state_manager: Optional state manager for sync state persistence
             progress_callback: Optional callback for progress updates
         """
-        self.source_client = source_client
-        self.dest_client = dest_client
+        self.source_mailbox = source_mailbox
+        self.dest_mailbox = dest_mailbox
         self.strategy = strategy
         self.state_manager = state_manager
         self.progress_callback = progress_callback
@@ -264,21 +250,13 @@ class SyncOperation:
         if dest_folder is None:
             dest_folder = source_folder
 
-        if not self.source_client.authenticated:
-            logger.error("Source client not authenticated")
-            return {"synced": 0, "skipped": 0, "failed": 0}
-
-        if not self.dest_client.authenticated:
-            logger.error("Destination client not authenticated")
-            return {"synced": 0, "skipped": 0, "failed": 0}
-
         logger.info(f"Syncing folder: {source_folder} → {dest_folder} (strategy: {self.strategy.value})")
 
         # Load sync state
         sync_state = self._load_sync_state(source_folder)
 
         # Get source UIDs
-        source_uids = _fetch_uids(self.source_client, source_folder)
+        source_uids = _fetch_uids(self.source_mailbox, source_folder)
         if not source_uids:
             logger.info(f"No messages in source folder {source_folder}")
             return {"synced": 0, "skipped": 0, "failed": 0}
@@ -305,7 +283,7 @@ class SyncOperation:
 
             try:
                 # Fetch message by UID
-                message_data = _fetch_message_by_uid(self.source_client, source_folder, uid)
+                message_data = _fetch_message_by_uid(self.source_mailbox, source_folder, uid)
 
                 if not message_data:
                     failed += 1
@@ -318,8 +296,29 @@ class SyncOperation:
                     logger.debug(f"Skipping duplicate message UID {uid}")
                     continue
 
-                # Upload to destination
-                if self.dest_client.upload_message(dest_folder, message_data):
+                # Upload to destination using imap-tools
+                try:
+                    # Get flags from source message if available
+                    self.source_mailbox.folder.set(source_folder)
+                    source_messages = list(self.source_mailbox.fetch())
+                    flags = set()
+                    for msg in source_messages:
+                        if str(msg.uid) == str(uid):
+                            flags = msg.flags
+                            break
+                    
+                    # Filter out system flags that can't be set (like \RECENT)
+                    settable_flags = {"\\Seen", "\\Answered", "\\Flagged", "\\Deleted", "\\Draft"}
+                    flags_set = set(flags) if flags else set()
+                    filtered_flags = {flag for flag in flags_set if flag in settable_flags}
+                    
+                    # Append to destination
+                    self.dest_mailbox.folder.set(dest_folder)
+                    self.dest_mailbox.append(
+                        message_data, 
+                        folder=dest_folder, 
+                        flag_set=filtered_flags if filtered_flags else None
+                    )
                     # Update sync state
                     sync_state.synced_uids.add(uid)
                     message_id = _extract_message_id(message_data)
@@ -344,10 +343,9 @@ class SyncOperation:
 
                     synced += 1
                     logger.debug(f"Synced message UID {uid}")
-
-                else:
+                except Exception as upload_error:
                     failed += 1
-                    logger.error(f"Failed to upload message UID {uid}")
+                    logger.error(f"Failed to upload message UID {uid}: {upload_error}")
 
             except Exception as e:
                 logger.error(f"Error syncing message UID {uid}: {e}")
@@ -377,7 +375,8 @@ class SyncOperation:
         Returns:
             Dictionary mapping folder to sync statistics
         """
-        source_folders = self.source_client.list_folders()
+        # List all folders from source
+        source_folders = [f.name for f in self.source_mailbox.folder.list()]
         if not source_folders:
             logger.warning("No folders found in source")
             return {}
