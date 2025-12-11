@@ -124,7 +124,7 @@ class DomainBatchProcessor:
         logger.info(f"Grouped {len(self.accounts)} accounts into {len(self.domain_batches)} domain batches")
 
     def _process_account(
-        self, account: AccountConfig, migration_id: str
+        self, account: AccountConfig, migration_id: str, account_progress_callback: Optional[Callable] = None
     ) -> AccountResult:
         """
         Process a single account migration.
@@ -132,6 +132,7 @@ class DomainBatchProcessor:
         Args:
             account: Account configuration to process
             migration_id: Unique migration identifier for state tracking
+            account_progress_callback: Optional progress callback for this account
 
         Returns:
             AccountResult with processing outcome
@@ -170,8 +171,17 @@ class DomainBatchProcessor:
                 return AccountResult(account_name=account.name, success=False, error=error_msg)
 
             try:
-                # Create migration instance
-                migration = EmailMigration(source_mailbox, dest_mailbox)
+                # Use account-specific callback if provided, otherwise use domain batch processor callback
+                migration_callback = account_progress_callback if account_progress_callback else (
+                    self.progress_callback if self.progress_callback else None
+                )
+                
+                # Create migration instance with progress callback
+                migration = EmailMigration(
+                    source_mailbox, 
+                    dest_mailbox,
+                    progress_callback=migration_callback
+                )
 
                 # Migrate all folders
                 result = migration.migrate_all_folders()
@@ -227,11 +237,20 @@ class DomainBatchProcessor:
         # Process each account in the batch
         for idx, account in enumerate(batch.accounts, 1):
             if self.progress_callback:
-                self.progress_callback(
-                    idx - 1,
-                    batch.total_accounts,
-                    f"Processing {account.name} in {batch.domain}",
-                )
+                try:
+                    self.progress_callback(
+                        idx - 1,
+                        batch.total_accounts,
+                        f"Processing {account.name} in {batch.domain}",
+                        folder=None  # No folder yet, just account level
+                    )
+                except TypeError:
+                    # Fallback to old signature
+                    self.progress_callback(
+                        idx - 1,
+                        batch.total_accounts,
+                        f"Processing {account.name} in {batch.domain}",
+                    )
 
             # Save checkpoint if state manager available
             if self.state_manager:
@@ -246,8 +265,63 @@ class DomainBatchProcessor:
                 except Exception as e:
                     logger.warning(f"Failed to save checkpoint for {account.name}: {e}")
 
-            # Process account
-            result = self._process_account(account, migration_id)
+            # Process account (pass domain and account info via closure in wrapper)
+            # Create account-specific wrapper callback
+            account_name = account.name
+            account_domain = batch.domain
+            
+            def account_progress_wrapper(
+                current: int, 
+                total: int, 
+                message: str, 
+                migrated_count: Optional[int] = None,
+                failed_count: Optional[int] = None,
+                folder: Optional[str] = None
+            ):
+                """Wrapper callback that adds account/domain context to folder progress."""
+                if self.progress_callback:
+                    try:
+                        # Try calling with kwargs including account/domain info if callback supports it
+                        self.progress_callback(
+                            current,
+                            total,
+                            message,
+                            migrated_count=migrated_count,
+                            failed_count=failed_count,
+                            folder=folder,
+                            account=account_name,
+                            domain=account_domain
+                        )
+                    except TypeError:
+                        # Fallback to old signature (positional args only)
+                        self.progress_callback(current, total, message)
+            
+            # Store account/domain context for use in _process_account
+            # #region agent log
+            try:
+                import json
+                import time
+                with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                    f.write(json.dumps({
+                        "location": "domain_batch_processor.py:300",
+                        "message": "Starting account processing",
+                        "data": {
+                            "account_name": account.name,
+                            "account_domain": batch.domain,
+                            "batch_domain": batch.domain,
+                            "batch_account_count": len(batch.accounts),
+                            "all_accounts_in_batch": [acc.name for acc in batch.accounts]
+                        },
+                        "timestamp": time.time(),
+                        "sessionId": "debug-session",
+                        "runId": "current",
+                        "hypothesisId": "E"
+                    }) + "\n")
+            except Exception:
+                pass
+            # #endregion agent log
+            
+            result = self._process_account(account, migration_id, account_progress_wrapper)
 
             if result.success:
                 batch.accounts_completed += 1

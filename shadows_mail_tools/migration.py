@@ -53,22 +53,34 @@ class EmailMigration:
         self.errors = []
 
         if self.progress_callback:
-            self.progress_callback(0, 0, f"Starting migration from {source_folder}")
+            try:
+                self.progress_callback(0, 0, f"Starting migration from {source_folder}", folder=source_folder)
+            except TypeError:
+                self.progress_callback(0, 0, f"Starting migration from {source_folder}")
 
         # Set source folder and get message count
         if self.progress_callback:
-            self.progress_callback(0, 0, f"Connecting to folder {source_folder}...")
+            try:
+                self.progress_callback(0, 0, f"Connecting to folder {source_folder}...", folder=source_folder)
+            except TypeError:
+                self.progress_callback(0, 0, f"Connecting to folder {source_folder}...")
         
         self.source_mailbox.folder.set(source_folder)
         
         if self.progress_callback:
-            self.progress_callback(0, 0, f"Counting messages in {source_folder}...")
+            try:
+                self.progress_callback(0, 0, f"Counting messages in {source_folder}...", folder=source_folder)
+            except TypeError:
+                self.progress_callback(0, 0, f"Counting messages in {source_folder}...")
         
         uids = self.source_mailbox.uids()
         total_messages = len(uids)
         
         if self.progress_callback:
-            self.progress_callback(0, total_messages, f"Found {total_messages} messages in {source_folder}")
+            try:
+                self.progress_callback(0, total_messages, f"Found {total_messages} messages in {source_folder}", folder=source_folder)
+            except TypeError:
+                self.progress_callback(0, total_messages, f"Found {total_messages} messages in {source_folder}")
         
         if limit:
             total_messages = min(total_messages, limit)
@@ -76,7 +88,10 @@ class EmailMigration:
 
         if total_messages == 0:
             if self.progress_callback:
-                self.progress_callback(0, 0, f"No messages found in {source_folder}")
+                try:
+                    self.progress_callback(0, 0, f"No messages found in {source_folder}", folder=source_folder)
+                except TypeError:
+                    self.progress_callback(0, 0, f"No messages found in {source_folder}")
             return {
                 "total": 0,
                 "migrated": 0,
@@ -86,7 +101,10 @@ class EmailMigration:
 
         # Fetch messages using imap-tools with progress updates
         if self.progress_callback:
-            self.progress_callback(0, total_messages, f"Fetching messages from {source_folder}")
+            try:
+                self.progress_callback(0, total_messages, f"Fetching messages from {source_folder}", folder=source_folder)
+            except TypeError:
+                self.progress_callback(0, total_messages, f"Fetching messages from {source_folder}")
 
         # Fetch messages with progress updates
         messages = []
@@ -144,7 +162,10 @@ class EmailMigration:
         
         if not messages:
             if self.progress_callback:
-                self.progress_callback(0, total_messages, "No messages to migrate")
+                try:
+                    self.progress_callback(0, total_messages, "No messages to migrate", folder=source_folder)
+                except TypeError:
+                    self.progress_callback(0, total_messages, "No messages to migrate")
             return {
                 "total": total_messages,
                 "migrated": 0,
@@ -335,11 +356,43 @@ class EmailMigration:
 
         for folder_idx, source_folder in enumerate(source_folders, 1):
             if self.progress_callback:
-                self.progress_callback(
-                    folder_idx - 1,
-                    len(source_folders),
-                    f"Processing folder {folder_idx}/{len(source_folders)}: {source_folder}"
-                )
+                try:
+                    self.progress_callback(
+                        folder_idx - 1,
+                        len(source_folders),
+                        f"Processing folder {folder_idx}/{len(source_folders)}: {source_folder}",
+                        folder=source_folder
+                    )
+                except TypeError:
+                    # Fallback to old signature
+                    self.progress_callback(
+                        folder_idx - 1,
+                        len(source_folders),
+                        f"Processing folder {folder_idx}/{len(source_folders)}: {source_folder}"
+                    )
+            
+            # #region agent log
+            try:
+                import json
+                import time
+                with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                    f.write(json.dumps({
+                        "location": "migration.py:357",
+                        "message": "Processing folder in migrate_all_folders",
+                        "data": {
+                            "folder_idx": folder_idx,
+                            "total_folders": len(source_folders),
+                            "source_folder": source_folder,
+                            "all_folders": source_folders[:10]  # First 10 for debugging
+                        },
+                        "timestamp": time.time(),
+                        "sessionId": "debug-session",
+                        "runId": "current",
+                        "hypothesisId": "D"
+                    }) + "\n")
+            except Exception:
+                pass
+            # #endregion agent log
             # Handle FolderMapping instance or dict
             if isinstance(folder_mapping, FolderMapping):
                 dest_folder = folder_mapping.map_folder(source_folder)

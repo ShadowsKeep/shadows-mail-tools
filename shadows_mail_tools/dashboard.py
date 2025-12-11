@@ -1,5 +1,6 @@
 """Terminal dashboard for email migration using Textual."""
 import asyncio
+import json
 import logging
 import sys
 import time
@@ -311,6 +312,10 @@ class MigrationDashboard(App):
         self.current_account: Optional[str] = None
         self.current_domain: Optional[str] = None
         self.current_folder: Optional[str] = None
+        # Track folder-level progress: folder_name -> {domain, fetched, total, migrated, failed, status}
+        self.folder_progress: Dict[str, Dict[str, any]] = {}
+        # Flag to prevent concurrent table updates
+        self._table_updating = False
 
     def compose(self) -> ComposeResult:
         """Create child widgets for the app."""
@@ -578,14 +583,14 @@ class MigrationDashboard(App):
     def _setup_domain_table(self) -> None:
         """Setup domain batch table with responsive columns."""
         table = self.query_one("#domain_table", DataTable)
-        # Use shorter column names for small terminals
+        # Show individual folders with their progress
         table.add_columns(
+            "Folder",
             "Domain",
-            "Status",
-            "Progress",
-            "Accts",
-            "Done",
-            "Failed"
+            "Fetched",
+            "Migrated",
+            "Total",
+            "Status"
         )
         table.cursor_type = "row"
 
@@ -599,17 +604,70 @@ class MigrationDashboard(App):
         if not self.is_migrating:
             return
 
-        # Update statistics
-        self._update_statistics()
+        try:
+            # Update statistics
+            self._update_statistics()
 
-        # Update view based on current mode
-        if self.view_mode == "domain":
-            self._update_domain_table()
-        else:
-            self._update_account_list()
+            # Update view based on current mode
+            if self.view_mode == "domain":
+                self._update_domain_table()
+            else:
+                self._update_account_list()
+        except Exception as e:
+            # Handle errors gracefully to prevent dashboard crashes
+            logger.debug(f"Error updating display: {e}", exc_info=True)
 
+    def _safe_query_one(self, selector: str, widget_type=None):
+        """Safely query for a widget, returning None if not found instead of raising."""
+        try:
+            widgets = list(self.query(selector))
+            if widget_type:
+                widgets = [w for w in widgets if isinstance(w, widget_type)]
+            return widgets[0] if widgets else None
+        except Exception:
+            return None
+    
     def _update_statistics(self) -> None:
         """Update statistics panel."""
+        # #region agent log
+        import json
+        import os
+        try:
+            with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                f.write(json.dumps({
+                    "sessionId": "debug-session",
+                    "runId": "run1",
+                    "hypothesisId": "A",
+                    "location": "dashboard.py:618",
+                    "message": "_update_statistics entry",
+                    "data": {
+                        "is_mounted": hasattr(self, '_mounted') and self._mounted,
+                        "has_screen": hasattr(self, 'screen') and self.screen is not None,
+                        "widgets_count": len(list(self.query("#stats_label"))) if hasattr(self, 'query') else -1
+                    },
+                    "timestamp": int(time.time() * 1000)
+                }) + "\n")
+        except: pass
+        # #endregion
+        
+        # Early return if app is not mounted - widgets may not be accessible yet
+        if not hasattr(self, '_mounted') or not self._mounted:
+            # #region agent log
+            try:
+                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                    f.write(json.dumps({
+                        "sessionId": "debug-session",
+                        "runId": "run1",
+                        "hypothesisId": "A",
+                        "location": "dashboard.py:647",
+                        "message": "_update_statistics early return - not mounted",
+                        "data": {},
+                        "timestamp": int(time.time() * 1000)
+                    }) + "\n")
+            except: pass
+            # #endregion
+            return
+        
         total = self.total_messages
         completed = self.completed_messages
         failed = self.failed_messages
@@ -623,19 +681,72 @@ class MigrationDashboard(App):
                 throughput = (completed / elapsed) * 60  # messages per minute
 
         # Update labels based on operation mode with Rich formatting
-        stats_label = self.query_one("#stats_label", Label)
+        # #region agent log
+        try:
+            with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                stats_label_exists = len(list(self.query("#stats_label"))) > 0
+                f.write(json.dumps({
+                    "sessionId": "debug-session",
+                    "runId": "run1",
+                    "hypothesisId": "B",
+                    "location": "dashboard.py:633",
+                    "message": "Before query_one stats_label",
+                    "data": {
+                        "stats_label_exists": stats_label_exists,
+                        "all_widgets": [w.id for w in self.query("*") if hasattr(w, 'id') and w.id]
+                    },
+                    "timestamp": int(time.time() * 1000)
+                }) + "\n")
+        except Exception as e:
+            try:
+                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                    f.write(json.dumps({
+                        "sessionId": "debug-session",
+                        "runId": "run1",
+                        "hypothesisId": "B",
+                        "location": "dashboard.py:633",
+                        "message": "Error checking widget existence",
+                        "data": {"error": str(e)},
+                        "timestamp": int(time.time() * 1000)
+                    }) + "\n")
+            except: pass
+        # #endregion
+        
+        # Use defensive query instead of query_one
+        stats_label = self._safe_query_one("#stats_label", Label)
+        if not stats_label:
+            # #region agent log
+            try:
+                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                    f.write(json.dumps({
+                        "sessionId": "debug-session",
+                        "runId": "run1",
+                        "hypothesisId": "C",
+                        "location": "dashboard.py:633",
+                        "message": "stats_label not found, returning early",
+                        "data": {},
+                        "timestamp": int(time.time() * 1000)
+                    }) + "\n")
+            except: pass
+            # #endregion
+            return
+        throughput_widget = self._safe_query_one("#stat_throughput", Static)
         if self.operation_mode == OperationMode.BACKUP:
             stats_label.update("[bold]Backup Statistics[/bold]")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] files/min")
+            if throughput_widget:
+                throughput_widget.update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] files/min")
         elif self.operation_mode == OperationMode.RESTORE:
             stats_label.update("[bold]Restore Statistics[/bold]")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
+            if throughput_widget:
+                throughput_widget.update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
         elif self.operation_mode == OperationMode.SYNC:
             stats_label.update("[bold]Sync Statistics[/bold]")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
+            if throughput_widget:
+                throughput_widget.update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
         else:
             stats_label.update("[bold]Migration Statistics[/bold]")
-            self.query_one("#stat_throughput", Static).update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
+            if throughput_widget:
+                throughput_widget.update(f"Throughput: [bold blue]{throughput:.1f}[/bold blue] msg/min")
 
         # Format numbers with Rich markup for better readability
         # Use thousands separators for large numbers
@@ -651,73 +762,224 @@ class MigrationDashboard(App):
             phase_text = f"Phase: [bold cyan]{phase_display}[/bold cyan]"
         else:
             phase_text = f"Phase: [dim]{phase_display}[/dim]"
-        self.query_one("#stat_phase", Static).update(phase_text)
+        phase_widget = self._safe_query_one("#stat_phase", Static)
+        if phase_widget:
+            phase_widget.update(phase_text)
         
-        self.query_one("#stat_total", Static).update(f"Total: [bold]{format_number(total)}[/bold]")
+        total_widget = self._safe_query_one("#stat_total", Static)
+        if total_widget:
+            total_widget.update(f"Total: [bold]{format_number(total)}[/bold]")
         
-        # Show fetched count only during migration mode
-        if self.operation_mode == OperationMode.MIGRATE:
-            fetched_display = format_number(self.fetched_messages)
-            if self.current_phase == "fetching":
-                self.query_one("#stat_fetched", Static).update(f"Fetched: [bold yellow]{fetched_display}[/bold yellow]")
+        # Show fetched count with percentage only during migration mode
+        fetched_widget = self._safe_query_one("#stat_fetched", Static)
+        if fetched_widget:
+            if self.operation_mode == OperationMode.MIGRATE:
+                fetched_display = format_number(self.fetched_messages)
+                # Calculate percentage if we have a total
+                if total > 0:
+                    fetched_pct = (self.fetched_messages / total) * 100
+                    fetched_display = f"{fetched_display} ({fetched_pct:.1f}%)"
+                else:
+                    fetched_display = f"{fetched_display} (-%)"
+                
+                if self.current_phase == "fetching":
+                    fetched_widget.update(f"Fetched: [bold yellow]{fetched_display}[/bold yellow]")
+                else:
+                    fetched_widget.update(f"Fetched: [dim]{fetched_display}[/dim]")
             else:
-                self.query_one("#stat_fetched", Static).update(f"Fetched: [dim]{fetched_display}[/dim]")
-        else:
-            self.query_one("#stat_fetched", Static).update(f"Fetched: [dim]-[/dim]")
+                fetched_widget.update(f"Fetched: [dim]-[/dim]")
         
         # Completed messages are actually migrated messages during migration
-        if self.operation_mode == OperationMode.MIGRATE:
-            self.query_one("#stat_completed", Static).update(f"Migrated: [bold green]{format_number(completed)}[/bold green]")
-        else:
-            self.query_one("#stat_completed", Static).update(f"Completed: [bold green]{format_number(completed)}[/bold green]")
+        completed_widget = self._safe_query_one("#stat_completed", Static)
+        if completed_widget:
+            if self.operation_mode == OperationMode.MIGRATE:
+                migrated_display = format_number(completed)
+                # Calculate percentage if we have a total
+                if total > 0:
+                    migrated_pct = (completed / total) * 100
+                    migrated_display = f"{migrated_display} ({migrated_pct:.1f}%)"
+                else:
+                    migrated_display = f"{migrated_display} (-%)"
+                completed_widget.update(f"Migrated: [bold green]{migrated_display}[/bold green]")
+            else:
+                completed_display = format_number(completed)
+                # Calculate percentage if we have a total
+                if total > 0:
+                    completed_pct = (completed / total) * 100
+                    completed_display = f"{completed_display} ({completed_pct:.1f}%)"
+                else:
+                    completed_display = f"{completed_display} (-%)"
+                completed_widget.update(f"Completed: [bold green]{completed_display}[/bold green]")
         
-        self.query_one("#stat_failed", Static).update(f"Failed: [bold red]{format_number(failed)}[/bold red]")
-        self.query_one("#stat_remaining", Static).update(f"Remaining: [bold yellow]{format_number(remaining)}[/bold yellow]")
+        failed_widget = self._safe_query_one("#stat_failed", Static)
+        if failed_widget:
+            failed_widget.update(f"Failed: [bold red]{format_number(failed)}[/bold red]")
+        
+        remaining_widget = self._safe_query_one("#stat_remaining", Static)
+        if remaining_widget:
+            remaining_widget.update(f"Remaining: [bold yellow]{format_number(remaining)}[/bold yellow]")
         
         # Update domain/account stats with Rich markup
-        self.query_one("#stat_domains", Static).update(f"Domains: [bold cyan]{format_number(self.total_domains)}[/bold cyan]")
-        self.query_one("#stat_accounts", Static).update(f"Accounts: [bold cyan]{format_number(self.total_accounts)}[/bold cyan]")
+        domains_widget = self._safe_query_one("#stat_domains", Static)
+        if domains_widget:
+            domains_widget.update(f"Domains: [bold cyan]{format_number(self.total_domains)}[/bold cyan]")
+        
+        accounts_widget = self._safe_query_one("#stat_accounts", Static)
+        if accounts_widget:
+            accounts_widget.update(f"Accounts: [bold cyan]{format_number(self.total_accounts)}[/bold cyan]")
+        
         current_account_display = self.current_account or "-"
         current_domain_display = self.current_domain or "-"
         current_folder_display = self.current_folder or "-"
-        self.query_one("#stat_current_account", Static).update(f"Current Account: [bold]{current_account_display}[/bold]")
-        self.query_one("#stat_current_domain", Static).update(f"Current Domain: [bold]{current_domain_display}[/bold]")
-        self.query_one("#stat_current_folder", Static).update(f"Current Folder: [bold cyan]{current_folder_display}[/bold cyan]")
+        
+        current_account_widget = self._safe_query_one("#stat_current_account", Static)
+        if current_account_widget:
+            current_account_widget.update(f"Current Account: [bold]{current_account_display}[/bold]")
+        
+        current_domain_widget = self._safe_query_one("#stat_current_domain", Static)
+        if current_domain_widget:
+            current_domain_widget.update(f"Current Domain: [bold]{current_domain_display}[/bold]")
+        
+        current_folder_widget = self._safe_query_one("#stat_current_folder", Static)
+        if current_folder_widget:
+            current_folder_widget.update(f"Current Folder: [bold cyan]{current_folder_display}[/bold cyan]")
 
     def _update_domain_table(self) -> None:
-        """Update domain batch table with Rich formatting."""
-        table = self.query_one("#domain_table", DataTable)
-        table.clear()
-
-        for domain, batch in self.batches.items():
-            status_icon = self._get_status_icon(batch.status)
-            progress = self._calculate_batch_progress(batch)
+        """Update domain batch table with Rich formatting - shows individual folders."""
+        # Prevent concurrent updates
+        if self._table_updating:
+            return
+        
+        try:
+            table = self.query_one("#domain_table", DataTable)
+        except Exception:
+            # Table not found yet, skip update
+            return
+        
+        # Check if app is mounted
+        if not hasattr(self, '_mounted') or not self._mounted:
+            return
+        
+        # Build rows from folder progress tracking
+        rows_to_add = []
+        
+        # #region agent log
+        try:
+            with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                f.write(json.dumps({
+                    "location": "dashboard.py:728",
+                    "message": "Updating domain table",
+                    "data": {
+                        "folder_progress_count": len(self.folder_progress),
+                        "folder_keys": list(self.folder_progress.keys())[:10]
+                    },
+                    "timestamp": time.time(),
+                    "sessionId": "debug-session",
+                    "runId": "current",
+                    "hypothesisId": "C"
+                }) + "\n")
+        except Exception:
+            pass
+        # #endregion agent log
+        
+        # If no folder progress yet, show batches as fallback
+        if not self.folder_progress:
+            # Clear table if empty but handle errors gracefully
+            try:
+                if table.row_count > 0:
+                    table.clear()
+            except Exception:
+                pass
+            return
+        
+        # Display each folder as a row
+        for folder_key, folder_data in sorted(self.folder_progress.items()):
+            folder_name = folder_data.get("folder", folder_key.split(":", 1)[-1] if ":" in folder_key else folder_key)
+            account = folder_data.get("account", "-")
+            domain = folder_data.get("domain", "-")
+            fetched = folder_data.get("fetched", 0)
+            total = folder_data.get("total", 0)
+            migrated = folder_data.get("migrated", 0)
+            failed = folder_data.get("failed", 0)
+            status = folder_data.get("status", "pending")
             
-            # Format progress with color based on completion
-            if progress >= 100:
-                progress_str = f"[green]{progress:.1f}%[/green]"
-            elif progress >= 50:
-                progress_str = f"[yellow]{progress:.1f}%[/yellow]"
+            # Calculate percentages
+            fetched_pct = (fetched / total * 100) if total > 0 else 0
+            migrated_pct = (migrated / total * 100) if total > 0 else 0
+            
+            # Format fetched count with percentage
+            if fetched > 0:
+                fetched_str = f"[yellow]{fetched:,} ({fetched_pct:.1f}%)[/yellow]"
             else:
-                progress_str = f"[blue]{progress:.1f}%[/blue]"
+                fetched_str = f"[dim]{fetched:,} ({fetched_pct:.1f}%)[/dim]"
             
-            # Format status with appropriate styling
-            status_text = f"{status_icon} {batch.status.value}"
-            if batch.status == BatchStatus.COMPLETED:
-                status_text = f"[green]{status_text}[/green]"
-            elif batch.status == BatchStatus.FAILED:
-                status_text = f"[red]{status_text}[/red]"
-            elif batch.status == BatchStatus.IN_PROGRESS:
-                status_text = f"[yellow]{status_text}[/yellow]"
-
-            table.add_row(
-                f"[bold]{domain}[/bold]",
-                status_text,
-                progress_str,
-                f"[cyan]{batch.total_accounts}[/cyan]",
-                f"[green]{batch.accounts_completed}[/green]",
-                f"[red]{batch.accounts_failed}[/red]",
-            )
+            # Format migrated count with percentage
+            if migrated > 0:
+                migrated_str = f"[green]{migrated:,} ({migrated_pct:.1f}%)[/green]"
+            else:
+                migrated_str = f"[dim]{migrated:,} ({migrated_pct:.1f}%)[/dim]"
+            
+            # Format status
+            status_icon = self._get_folder_status_icon(status)
+            if status == "completed":
+                status_str = f"[green]{status_icon} {status}[/green]"
+            elif status == "failed":
+                status_str = f"[red]{status_icon} {status}[/red]"
+            elif status == "fetching" or status == "migrating":
+                status_str = f"[yellow]{status_icon} {status}[/yellow]"
+            else:
+                status_str = f"[dim]{status_icon} {status}[/dim]"
+            
+            # Truncate long folder names for display
+            folder_display = folder_name
+            if len(folder_display) > 30:
+                folder_display = folder_display[:27] + "..."
+            
+            # If multiple accounts, show account in folder display for clarity
+            if account and account != "-":
+                folder_display = f"{folder_display} ({account})"
+            
+            rows_to_add.append((
+                f"[bold]{folder_display}[/bold]",
+                f"[cyan]{domain}[/cyan]",
+                fetched_str,
+                migrated_str,
+                f"{total:,}",
+                status_str,
+            ))
+        
+        # Update table atomically: clear then add all rows
+        self._table_updating = True
+        try:
+            # Check current row count to avoid race conditions
+            current_row_count = table.row_count
+            
+            # Clear table only if it has rows
+            if current_row_count > 0:
+                table.clear()
+            
+            # Add all new rows
+            for row in rows_to_add:
+                try:
+                    table.add_row(*row)
+                except Exception as e:
+                    # If adding a row fails, log and continue with next row
+                    logger.debug(f"Error adding row to domain table: {e}", exc_info=True)
+                    continue
+        except Exception as e:
+            # Handle race conditions gracefully - table might be in transition
+            logger.debug(f"Error updating domain table: {e}", exc_info=True)
+            # Try to recover by adding rows without clearing if clear failed
+            try:
+                for row in rows_to_add:
+                    try:
+                        table.add_row(*row)
+                    except Exception:
+                        continue  # Skip this row and continue
+            except Exception:
+                pass  # If this also fails, just skip this update cycle
+        finally:
+            self._table_updating = False
 
     def _update_account_list(self) -> None:
         """Update account list view."""
@@ -766,6 +1028,17 @@ class MigrationDashboard(App):
         }
         return icons.get(status, "❓")
 
+    def _get_folder_status_icon(self, status: str) -> str:
+        """Get icon for folder status."""
+        icons = {
+            "pending": "⏳",
+            "fetching": "⬇️",
+            "migrating": "⬆️",
+            "completed": "✅",
+            "failed": "❌",
+        }
+        return icons.get(status, "❓")
+
     def _calculate_batch_progress(self, batch: DomainBatch) -> float:
         """Calculate progress percentage for a batch."""
         if batch.total_accounts == 0:
@@ -778,7 +1051,12 @@ class MigrationDashboard(App):
         Uses Rich Text objects for better performance and styling control.
         RichLog properly handles multi-line messages and Rich markup.
         """
-        log_widget = self.query_one("#migration_log", RichLog)
+        try:
+            log_widget = self.query_one("#migration_log", RichLog)
+        except Exception:
+            # Widget not available (e.g., called from background thread or UI not ready)
+            logger.debug(f"Could not access log widget: {message}")
+            return
         timestamp = datetime.now().strftime("%H:%M:%S")
         
         # Build the message using Rich Text object for better performance
@@ -836,6 +1114,7 @@ class MigrationDashboard(App):
         self.failed_messages = 0
         self.total_messages = 0
         self.current_phase = "idle"
+        self.folder_progress = {}  # Reset folder progress tracking
         self.log_message("Starting email migration...", "success")
 
         # Initialize batches from processor
@@ -853,7 +1132,9 @@ class MigrationDashboard(App):
             message: str, 
             migrated_count: Optional[int] = None,
             failed_count: Optional[int] = None,
-            folder: Optional[str] = None
+            folder: Optional[str] = None,
+            account: Optional[str] = None,
+            domain: Optional[str] = None
         ):
             """Progress callback for migration."""
             domain = None
@@ -863,11 +1144,32 @@ class MigrationDashboard(App):
                 if start >= 0 and end > start:
                     domain = message[start + 1 : end]
                     message = message[end + 1 :].strip()
+            
+            # Use explicitly passed account/domain, or extract from message
+            if account:
+                self.current_account = account
+            elif "processing" in message.lower() and "in" in message.lower():
+                # Extract account name from messages like "Processing {account.name} in {domain}"
+                parts = message.split(" in ")
+                if len(parts) >= 2:
+                    account_part = parts[0].replace("Processing", "").strip()
+                    if account_part:
+                        self.current_account = account_part
+            
+            if domain:
+                self.current_domain = domain
+            elif "processing" in message.lower() and "in" in message.lower():
+                parts = message.split(" in ")
+                if len(parts) >= 2:
+                    domain_part = parts[1].strip()
+                    if domain_part:
+                        self.current_domain = domain_part
 
             # Determine current phase based on message content
             message_lower = message.lower()
             is_fetching = "fetching" in message_lower and "migration" not in message_lower
             is_migrating = "migration" in message_lower or (migrated_count is not None)
+            is_found_messages = "found" in message_lower and "messages" in message_lower
             
             # Update phase indicator
             if is_fetching:
@@ -912,12 +1214,103 @@ class MigrationDashboard(App):
             if failed_count is not None:
                 self.failed_messages = failed_count
                 
-            # Update current folder being processed
+            # Update current folder being processed and track folder-level progress
             if folder:
                 self.current_folder = folder
-                # Extract domain from folder if possible for domain tracking
-                if not self.current_domain:
-                    self.current_domain = folder.split('.')[-1] if '.' in folder else None
+                # Extract domain from folder or use current_domain
+                folder_domain = self.current_domain
+                if not folder_domain:
+                    # Try to extract domain from folder name or account
+                    folder_domain = folder.split('.')[-1] if '.' in folder else None
+                    if not folder_domain and self.current_account:
+                        # Try to extract from account name if it contains @
+                        try:
+                            folder_domain = extract_domain_from_username(self.current_account)
+                        except Exception:
+                            pass
+                
+                # Use explicitly passed account/domain if available
+                account_for_key = account if account else self.current_account
+                domain_for_key = domain if domain else folder_domain
+                
+                # Create unique key for folder tracking: account:folder or domain:folder
+                # This ensures folders with same name from different accounts don't overwrite each other
+                account_key = account_for_key or domain_for_key or "unknown"
+                folder_key = f"{account_key}:{folder}"
+                
+                # #region agent log
+                try:
+                    import json
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "dashboard.py:1043",
+                            "message": "Tracking folder with unique key",
+                            "data": {
+                                "folder": folder,
+                                "folder_key": folder_key,
+                                "account": account_for_key,
+                                "domain": domain_for_key,
+                                "current_account": self.current_account,
+                                "total_folders_tracked": len(self.folder_progress),
+                                "folder_keys": list(self.folder_progress.keys())[:5]
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "B"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
+                
+                # Initialize or update folder progress tracking
+                if folder_key not in self.folder_progress:
+                    self.folder_progress[folder_key] = {
+                        "folder": folder,  # Store original folder name for display
+                        "account": account_for_key or "-",
+                        "domain": domain_for_key or "-",
+                        "fetched": 0,
+                        "total": total if total > 0 else 0,
+                        "migrated": 0,
+                        "failed": 0,
+                        "status": "pending",
+                    }
+                
+                # Update folder progress based on phase
+                folder_data = self.folder_progress[folder_key]
+                
+                # If we found messages, initialize total
+                if is_found_messages and total > 0:
+                    folder_data["total"] = total
+                    folder_data["status"] = "pending"  # Will switch to fetching next
+                
+                if is_fetching:
+                    folder_data["fetched"] = current
+                    if total > 0:
+                        folder_data["total"] = total
+                    folder_data["status"] = "fetching"
+                elif is_migrating or migrated_count is not None:
+                    folder_data["status"] = "migrating"
+                    if migrated_count is not None:
+                        folder_data["migrated"] = migrated_count
+                    if failed_count is not None:
+                        folder_data["failed"] = failed_count
+                    # Update total if provided
+                    if total > 0:
+                        folder_data["total"] = total
+                    # If fetching wasn't tracked, set fetched to total
+                    if folder_data["fetched"] == 0 and total > 0:
+                        folder_data["fetched"] = total
+                elif "complete" in message_lower or "finished" in message_lower:
+                    folder_data["status"] = "completed"
+                elif "failed" in message_lower or "error" in message_lower:
+                    folder_data["status"] = "failed"
+                
+                # Update current account/domain for display
+                if account_for_key and not self.current_account:
+                    self.current_account = account_for_key
+                if domain_for_key and not self.current_domain:
+                    self.current_domain = domain_for_key
             
             # Only log important messages (errors, completion, starting), not progress updates
             # Progress is shown in statistics and domain batch view only
@@ -931,6 +1324,27 @@ class MigrationDashboard(App):
             
             # Update statistics display (this shows progress in the stats panel)
             # Note: _update_display() also calls _update_statistics(), but calling it here ensures immediate update
+            # #region agent log
+            try:
+                import json
+                with open("/root/shadows-mail-tools/.cursor/debug.log", "a") as f:
+                    f.write(json.dumps({
+                        "sessionId": "debug-session",
+                        "runId": "run1",
+                        "hypothesisId": "D",
+                        "location": "dashboard.py:1239",
+                        "message": "progress_callback calling _update_statistics",
+                        "data": {
+                            "current": current,
+                            "total": total,
+                            "message": message[:50],
+                            "is_mounted": hasattr(self, '_mounted') and self._mounted,
+                            "has_screen": hasattr(self, 'screen') and self.screen is not None
+                        },
+                        "timestamp": int(time.time() * 1000)
+                    }) + "\n")
+            except: pass
+            # #endregion
             self._update_statistics()
             
             # Update domain/account views to show progress
