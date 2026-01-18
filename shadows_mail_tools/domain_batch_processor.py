@@ -155,16 +155,150 @@ class DomainBatchProcessor:
 
             # Connect and login to source
             try:
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:158",
+                            "message": "Before source_mailbox.login",
+                            "data": {
+                                "account_name": account.name,
+                                "source_host": account.source_host,
+                                "source_port": account.source_port,
+                                "source_username": account.source_username
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "G"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
+                
                 source_mailbox.login(account.source_username, account.source_password)
+                
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:158",
+                            "message": "After source_mailbox.login (success)",
+                            "data": {
+                                "account_name": account.name,
+                                "has_client": hasattr(source_mailbox, 'client'),
+                                "client_state": str(source_mailbox.client.state) if hasattr(source_mailbox, 'client') and hasattr(source_mailbox.client, 'state') else "unknown"
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "G"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
             except Exception as e:
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:158",
+                            "message": "source_mailbox.login failed",
+                            "data": {
+                                "account_name": account.name,
+                                "error_type": type(e).__name__,
+                                "error_message": str(e)[:500]
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "G"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
+                
                 error_msg = f"Failed to connect to source server for {account.name}: {e}"
                 logger.error(error_msg)
                 return AccountResult(account_name=account.name, success=False, error=error_msg)
 
             # Connect and login to destination
             try:
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:166",
+                            "message": "Before dest_mailbox.login",
+                            "data": {
+                                "account_name": account.name,
+                                "dest_host": account.dest_host,
+                                "dest_port": account.dest_port,
+                                "dest_username": account.dest_username
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "H"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
+                
                 dest_mailbox.login(account.dest_username, account.dest_password)
+                
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:166",
+                            "message": "After dest_mailbox.login (success)",
+                            "data": {
+                                "account_name": account.name,
+                                "has_client": hasattr(dest_mailbox, 'client'),
+                                "client_state": str(dest_mailbox.client.state) if hasattr(dest_mailbox, 'client') and hasattr(dest_mailbox.client, 'state') else "unknown"
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "H"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
             except Exception as e:
+                # #region agent log
+                try:
+                    import json
+                    import time
+                    with open('/root/shadows-mail-tools/.cursor/debug.log', 'a') as f:
+                        f.write(json.dumps({
+                            "location": "domain_batch_processor.py:166",
+                            "message": "dest_mailbox.login failed",
+                            "data": {
+                                "account_name": account.name,
+                                "error_type": type(e).__name__,
+                                "error_message": str(e)[:500]
+                            },
+                            "timestamp": time.time(),
+                            "sessionId": "debug-session",
+                            "runId": "current",
+                            "hypothesisId": "H"
+                        }) + "\n")
+                except Exception:
+                    pass
+                # #endregion agent log
+                
                 error_msg = f"Failed to connect to destination server for {account.name}: {e}"
                 logger.error(error_msg)
                 source_mailbox.logout()
@@ -176,11 +310,29 @@ class DomainBatchProcessor:
                     self.progress_callback if self.progress_callback else None
                 )
                 
-                # Create migration instance with progress callback
+                # Store credentials for reconnection
+                source_credentials = (
+                    account.source_host,
+                    account.source_username,
+                    account.source_password,
+                    account.source_port,
+                    account.source_use_ssl
+                )
+                dest_credentials = (
+                    account.dest_host,
+                    account.dest_username,
+                    account.dest_password,
+                    account.dest_port,
+                    account.dest_use_ssl
+                )
+                
+                # Create migration instance with progress callback and credentials for reconnection
                 migration = EmailMigration(
                     source_mailbox, 
                     dest_mailbox,
-                    progress_callback=migration_callback
+                    progress_callback=migration_callback,
+                    source_credentials=source_credentials,
+                    dest_credentials=dest_credentials
                 )
 
                 # Migrate all folders

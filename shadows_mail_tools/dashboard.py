@@ -875,26 +875,54 @@ class MigrationDashboard(App):
             ))
         
         # Update table atomically: clear then add all rows
+        # Use call_later to defer update to next render cycle to avoid race conditions
         self._table_updating = True
         try:
             # Check current row count to avoid race conditions
             current_row_count = table.row_count
             
-            # Clear table only if it has rows
-            if current_row_count > 0:
-                table.clear()
+            # Instead of clearing immediately, we'll replace rows more carefully
+            # First, remove rows that are no longer needed, then add new ones
+            # This reduces the chance of rendering a row that was just cleared
+            
+            # If we have rows to add, clear and rebuild
+            if rows_to_add:
+                # Clear table only if it has rows, and do it atomically
+                if current_row_count > 0:
+                    try:
+                        # Use a small delay to let any ongoing render complete
+                        # But since we're already on the main thread, just clear directly
+                        table.clear()
+                    except (KeyError, AttributeError) as e:
+                        # If clear fails due to race condition, try to recover
+                        logger.debug(f"Error clearing domain table (race condition): {e}")
+                        # Try to clear by removing rows individually
+                        try:
+                            while table.row_count > 0:
+                                # Get first row key and remove it
+                                row_keys = list(table.rows.keys())
+                                if row_keys:
+                                    table.remove_row(row_keys[0])
+                                else:
+                                    break
+                        except Exception:
+                            pass  # If that also fails, just continue
             
             # Add all new rows
             for row in rows_to_add:
                 try:
                     table.add_row(*row)
+                except (KeyError, AttributeError) as e:
+                    # If adding a row fails due to race condition, log and continue
+                    logger.debug(f"Error adding row to domain table (race condition): {e}")
+                    continue
                 except Exception as e:
-                    # If adding a row fails, log and continue with next row
+                    # Other errors - log and continue
                     logger.debug(f"Error adding row to domain table: {e}", exc_info=True)
                     continue
-        except Exception as e:
+        except (KeyError, AttributeError) as e:
             # Handle race conditions gracefully - table might be in transition
-            logger.debug(f"Error updating domain table: {e}", exc_info=True)
+            logger.debug(f"Error updating domain table (race condition): {e}")
             # Try to recover by adding rows without clearing if clear failed
             try:
                 for row in rows_to_add:
@@ -904,6 +932,9 @@ class MigrationDashboard(App):
                         continue  # Skip this row and continue
             except Exception:
                 pass  # If this also fails, just skip this update cycle
+        except Exception as e:
+            # Handle other errors
+            logger.debug(f"Error updating domain table: {e}", exc_info=True)
         finally:
             self._table_updating = False
 
